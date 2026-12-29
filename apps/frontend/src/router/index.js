@@ -3,6 +3,7 @@ import { auth, initializeAuth } from '../composables/useAuth'
 
 // Routes with a title appear in the Ideas directory automatically.
 export const routes = [
+  { path: "/ideas/pdf-annotator", name: "pdf-annotator", component: () => import("../views/PdfAnnotatorView.vue"), meta: { title: "PDF annotator" } },
   { path: '/coding-lessons', name: 'coding-lessons', component: () => import('../views/CodingLessonsView.vue'), meta: { title: 'Coding lessons', fullscreen: true } },
   { path: '/coding-lessons/:lessonId/:exerciseId?', name: 'coding-exercise', component: () => import('../views/CodingLessonView.vue'), meta: { fullscreen: true } },
   { path: '/python-practice', name: 'python-practice', redirect: '/coding-lessons/encapsulation/bank-account', meta: { title: 'Python coding practice' } },

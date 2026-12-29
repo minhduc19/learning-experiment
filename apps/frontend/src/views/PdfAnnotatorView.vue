@@ -1,0 +1,182 @@
+<script setup>
+import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
+import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
+import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
+import { PDFDocument, rgb } from 'pdf-lib'
+
+GlobalWorkerOptions.workerSrc = workerUrl
+const input = ref(null), canvas = ref(null), viewport = shallowRef(null)
+const name = ref(''), page = ref(1), count = ref(0), mode = ref('Highlight')
+const marks = ref([]), redoStack = ref([]), stroke = ref(null)
+const busy = ref(false), error = ref('')
+let bytes, documentTask, disposed = false, pointer = null
+const visible = computed(() => [...marks.value, stroke.value].filter(m => m?.page === page.value))
+
+async function render(doc, number) {
+  const pdfPage = await doc.getPage(number)
+  const view = pdfPage.getViewport({ scale: 1 })
+  const scaled = pdfPage.getViewport({ scale: Math.min(2, 1800 / Math.max(view.width, view.height)) })
+  const buffer = document.createElement('canvas')
+  buffer.width = Math.ceil(scaled.width)
+  buffer.height = Math.ceil(scaled.height)
+  await pdfPage.render({ canvas: buffer, viewport: scaled }).promise
+  if (disposed) return
+  canvas.value.width = buffer.width
+  canvas.value.height = buffer.height
+  canvas.value.getContext('2d').drawImage(buffer, 0, 0)
+  viewport.value = view
+  page.value = number
+}
+
+async function openFile(event) {
+  const file = event.target.files[0]
+  event.target.value = ''
+  if (!file || busy.value) return
+  if (marks.value.length && !confirm('Replace this PDF and discard the current marks?')) return
+  busy.value = true
+  error.value = ''
+  let next
+  try {
+    const data = new Uint8Array(await file.arrayBuffer())
+    next = getDocument({ data: data.slice(), isEvalSupported: false, useSystemFonts: true })
+    next.onPassword = () => { error.value = 'Open an unprotected copy of this PDF.'; next.destroy() }
+    const doc = await next.promise
+    await render(doc, 1)
+    if (disposed) { await next.destroy(); return }
+    documentTask?.destroy()
+    documentTask = next
+    bytes = data
+    count.value = doc.numPages
+    name.value = file.name
+    marks.value = []
+    redoStack.value = []
+  } catch {
+    next?.destroy()
+    error.value ||= 'This PDF could not be opened.'
+  } finally { busy.value = false }
+}
+
+async function navigate(number) {
+  busy.value = true
+  error.value = ''
+  try { await render(await documentTask.promise, number) }
+  catch { error.value = 'This page could not be displayed.' }
+  finally { busy.value = false }
+}
+
+function point(event) {
+  const rect = event.currentTarget.getBoundingClientRect()
+  const { width, height } = viewport.value
+  return [
+    Math.max(0, Math.min(width, (event.clientX - rect.left) * width / rect.width)),
+    Math.max(0, Math.min(height, (event.clientY - rect.top) * height / rect.height)),
+  ]
+}
+function begin(event) {
+  if (busy.value || pointer !== null || event.button !== 0) return
+  event.currentTarget.setPointerCapture(event.pointerId)
+  pointer = event.pointerId
+  const start = point(event)
+  stroke.value = { page: page.value, mode: mode.value, points: [start, start] }
+}
+function move(event) {
+  if (pointer !== event.pointerId) return
+  if (stroke.value.mode === 'Highlight') stroke.value.points[1] = point(event)
+  else stroke.value.points.push(point(event))
+}
+function finish(event) {
+  if (pointer !== event.pointerId) return
+  if (event.type === 'pointerup') {
+    move(event)
+    const mark = stroke.value
+    const [x, y] = mark.points[0]
+    if (mark.points.some(([a,b]) => a !== x || b !== y)) {
+      marks.value.push(mark)
+      redoStack.value = []
+    }
+  }
+  pointer = null
+  stroke.value = null
+}
+function box([[x,y],[a,b]]) {
+  return { x: Math.min(x,a), y: Math.min(y,b), width: Math.abs(x-a), height: Math.abs(y-b) }
+}
+
+async function download() {
+  busy.value = true
+  error.value = ''
+  try {
+    const output = await PDFDocument.load(bytes)
+    const source = await documentTask.promise
+    const views = new Map()
+    for (const mark of marks.value) {
+      if (!views.has(mark.page)) views.set(mark.page, (await source.getPage(mark.page)).getViewport({ scale: 1 }))
+      const view = views.get(mark.page)
+      const target = output.getPage(mark.page - 1)
+      const points = mark.points.map(([x,y]) => view.convertToPdfPoint(x,y))
+      if (mark.mode === 'Highlight') {
+        target.drawRectangle({ ...box(points), color: rgb(1,.82,0), opacity: .35 })
+      } else {
+        for (let i = 1; i < points.length; i++) {
+          const [x,y] = points[i-1], [a,b] = points[i]
+          target.drawLine({ start: {x,y}, end: {x:a,y:b}, thickness: 2 / view.userUnit, color: rgb(.12,.25,.55) })
+        }
+      }
+    }
+    const url = URL.createObjectURL(new Blob([await output.save()], { type: 'application/pdf' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = name.value.replace(/\.pdf$/i, '') + '-annotated.pdf'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 60000)
+  } catch { error.value = 'Could not export this PDF. Your marks are still here.' }
+  finally { busy.value = false }
+}
+onBeforeUnmount(() => { disposed = true; documentTask?.destroy() })
+</script>
+
+<template>
+  <main class="page annotator">
+    <RouterLink to="/ideas">← Ideas</RouterLink>
+    <h1>PDF annotator</h1>
+    <p>Open a PDF, mark the page, and download your annotated copy. Your file stays in this browser tab.</p>
+    <input ref="input" hidden type="file" accept=".pdf,application/pdf" @change="openFile">
+    <div class="tools">
+      <button :disabled="busy" @click="input.click()">Open PDF</button>
+      <strong>{{ name }}</strong>
+    </div>
+    <p v-if="busy" role="status">Processing PDF…</p>
+    <p v-if="error" role="alert">{{ error }}</p>
+    <fieldset v-if="count" :disabled="busy" class="tools">
+      <legend>Page tools</legend>
+      <button :disabled="page === 1" @click="navigate(page-1)">Previous</button>
+      <span>Page {{ page }} of {{ count }}</span>
+      <button :disabled="page === count" @click="navigate(page+1)">Next</button>
+      <button v-for="tool in ['Highlight','Pen']" :key="tool" :aria-pressed="mode === tool" @click="mode = tool">{{ tool }}</button>
+      <button :disabled="!marks.length" @click="redoStack.push(marks.pop())">Undo</button>
+      <button :disabled="!redoStack.length" @click="marks.push(redoStack.pop())">Redo</button>
+      <button :disabled="!marks.length" @click="download">Download annotated PDF</button>
+    </fieldset>
+    <div v-show="count" class="sheet">
+      <canvas ref="canvas" aria-label="PDF page preview"></canvas>
+      <svg v-if="viewport" :viewBox="'0 0 ' + viewport.width + ' ' + viewport.height" preserveAspectRatio="none"
+        aria-label="Draw on the page" @pointerdown="begin" @pointermove="move" @pointerup="finish" @pointercancel="finish">
+        <template v-for="(mark,i) in visible" :key="i">
+          <rect v-if="mark.mode === 'Highlight'" v-bind="box(mark.points)" fill="#ffd100" opacity=".35"/>
+          <polyline v-else :points="mark.points.map(p => p.join(',')).join(' ')" fill="none" stroke="#1f408c" stroke-width="2"/>
+        </template>
+      </svg>
+    </div>
+  </main>
+</template>
+
+<style scoped>
+.tools { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; margin-block: 1rem; }
+fieldset { border: 1px solid #bfcec6; border-radius: .6rem; padding: 1rem; }
+button { cursor: pointer; padding: .45rem .8rem; }
+button[aria-pressed=true] { background: #28543e; color: white; }
+button:disabled { cursor: default; }
+.sheet { position: relative; max-width: 54rem; margin: auto; box-shadow: 0 2px 12px #0002; }
+canvas { display: block; width: 100%; }
+svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+</style>
