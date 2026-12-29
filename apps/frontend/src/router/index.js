@@ -9,8 +9,18 @@ const routes = [
   { path: '/:pathMatch(.*)*', redirect: '/private-booking-management' },
 ]
 
-export default createRouter({
+const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),
   routes,
   scrollBehavior: () => ({ top: 0 }),
 })
+
+// A deploy replaces the page files, so a tab opened before it has to reload once.
+router.onError((error, to) => {
+  if (sessionStorage.getItem('reloaded-for') === to.fullPath) return
+  sessionStorage.setItem('reloaded-for', to.fullPath)
+  location.assign(to.fullPath)
+})
+router.afterEach(() => sessionStorage.removeItem('reloaded-for'))
+
+export default router

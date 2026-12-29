@@ -6,7 +6,10 @@ import { PDFDocument, rgb } from 'pdf-lib'
 import InkPad from '../components/InkPad.vue'
 import ToolIcon from '../components/ToolIcon.vue'
 import { matches } from '../utils/answers'
+import { readInk } from '../utils/handwriting'
+import { prepare, recognise } from '../utils/ocr'
 import { embeddedText, screenshot } from '../utils/pdfRegion'
+import { embeddedWords, scannedWords } from '../utils/pdfWords'
 import { isPalm, startWriting, stopWriting, writing } from '../utils/pen'
 
 // Version 2 (words) finds every word itself; version 1 has you draw rectangles.
@@ -104,7 +107,6 @@ async function findWords(number, scan = false) {
   found.value[number] = { items: [], status: scan ? 'Reading the page image…' : 'Finding words…', scanned: scan, busy: true, progress: null }
   const result = found.value[number]
   try {
-    const { embeddedWords, scannedWords } = await import('../utils/pdfWords')
     const pdfPage = await (await task.promise).getPage(number)
     let items = scan ? [] : await embeddedWords(pdfPage)
     if (!items.length) {
@@ -203,7 +205,6 @@ async function capture(mark) {
     result.text = text
     if (!text) {
       result.status = 'No text in the PDF here. Reading the image…'
-      const { recognise } = await import('../utils/ocr')
       result.text = await recognise(picture)
     }
     result.status = text ? '' : result.text ? 'Read from the image. Check it for mistakes.' : 'No text found in this area.'
@@ -250,7 +251,7 @@ function chooseAnswerMode(choice) {
   if (choice !== 'Handwrite') return
   // Handwriting is checked from the list.
   panelOpen.value = true
-  import('../utils/handwriting').catch(() => {})
+  prepare()
 }
 function resetCheck(mark) {
   mark.check = null
@@ -262,7 +263,6 @@ async function checkInk(mark) {
   // Changing the ink replaces mark.check, which discards this result.
   const check = mark.check
   try {
-    const { readInk } = await import('../utils/handwriting')
     const { text, correct } = await readInk(mark.ink, mark.capture.text)
     if (mark.check !== check) return
     mark.known = correct
