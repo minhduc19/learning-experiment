@@ -6,9 +6,13 @@ import { PDFDocument, rgb } from 'pdf-lib'
 import { matches } from '../utils/answers'
 import { embeddedText, screenshot } from '../utils/pdfRegion'
 
+// Version 2 (words) finds every word itself; version 1 has you draw rectangles.
+const props = defineProps({ words: Boolean })
+const tools = props.words ? ['Select words', 'Highlight', 'Pen'] : ['Highlight', 'Pen', 'Rectangle']
+const boxTool = props.words ? 'Select words' : 'Rectangle'
 GlobalWorkerOptions.workerSrc = workerUrl
 const input = ref(null), canvas = ref(null), viewport = shallowRef(null)
-const name = ref(''), page = ref(1), count = ref(0), mode = ref('Highlight')
+const name = ref(''), page = ref(1), count = ref(0), mode = ref(tools[0])
 const colours = [['Red', '#d92d20'], ['Orange', '#e8730c'], ['Green', '#12803c'], ['Blue', '#1f5fd1'], ['Black', '#111111']]
 const colour = ref(colours[0][1])
 const marks = ref([]), redoStack = ref([]), stroke = ref(null)
@@ -20,7 +24,11 @@ const covered = ref(false)
 const correct = computed(() => captures.value.filter(isCorrect).length)
 // Larger covers go first so a rectangle inside another stays clickable.
 const covers = computed(() => captures.value.filter(m => m.page === page.value)
-  .sort((a, b) => area(b) - area(a)))
+  .sort((a, b) => props.words ? a.order - b.order : area(b) - area(a)))
+// Page number → { items, status, scanned }.
+const found = ref({})
+const pageWords = computed(() => found.value[page.value])
+const showPanel = computed(() => panelOpen.value && (props.words || captures.value.length > 0))
 const imageUrls = []
 const visible = computed(() => [...marks.value, stroke.value].filter(m => m?.page === page.value))
 
@@ -63,13 +71,15 @@ async function openFile(event) {
     marks.value = []
     active.value = null
     covered.value = false
-    panelOpen.value = false
+    panelOpen.value = props.words
+    found.value = {}
     releaseImages()
     redoStack.value = []
   } catch {
     next?.destroy()
     error.value ||= 'This PDF could not be opened.'
   } finally { busy.value = false }
+  if (documentTask === next) findWords(1)
 }
 
 async function navigate(number) {
@@ -78,6 +88,48 @@ async function navigate(number) {
   try { await render(await documentTask.promise, number) }
   catch { error.value = 'This page could not be displayed.' }
   finally { busy.value = false }
+  findWords(page.value)
+}
+
+async function findWords(number, scan = false) {
+  if (!props.words || (found.value[number] && !scan)) return
+  const task = documentTask
+  found.value[number] = { items: [], status: scan ? 'Reading the page image…' : 'Finding words…', scanned: scan, busy: true }
+  const result = found.value[number]
+  try {
+    const { embeddedWords, scannedWords } = await import('../utils/pdfWords')
+    const pdfPage = await (await task.promise).getPage(number)
+    let items = scan ? [] : await embeddedWords(pdfPage)
+    if (!items.length) {
+      result.scanned = true
+      result.status = 'Reading the page image…'
+      items = await scannedWords(pdfPage)
+    }
+    result.items = items
+    result.status = !items.length ? 'No words found on this page.'
+      : `${items.length} words found.` + (result.scanned ? ' Read from the image, so check for mistakes.' : '')
+  } catch { result.status = 'The words on this page could not be read.' }
+  result.busy = false
+}
+function rescan() {
+  const number = page.value
+  if (marks.value.some(m => m.capture && m.page === number) && !confirm('Read this page again and clear its selected words?')) return
+  marks.value = marks.value.filter(m => !m.capture || m.page !== number)
+  redoStack.value = []
+  findWords(number, true)
+}
+function wordMark(order) {
+  return marks.value.find(m => m.capture && m.page === page.value && m.order === order)
+}
+function toggleWord({ text, box: { x, y, width, height } }, order) {
+  const mark = wordMark(order)
+  redoStack.value = []
+  if (mark) {
+    marks.value = marks.value.filter(m => m !== mark)
+    return
+  }
+  marks.value.push({ page: page.value, mode: 'Rectangle', order, points: [[x - 1, y - .5], [x + width + 1, y + height + .5]], colour: colour.value, answer: '', capture: { image: '', text, status: '', copied: false } })
+  active.value = marks.value.at(-1)
 }
 
 function point(event) {
@@ -89,7 +141,7 @@ function point(event) {
   ]
 }
 function begin(event) {
-  if (busy.value || covered.value || pointer !== null || event.button !== 0) return
+  if (busy.value || covered.value || mode.value === 'Select words' || pointer !== null || event.button !== 0) return
   event.currentTarget.setPointerCapture(event.pointerId)
   pointer = event.pointerId
   const start = point(event)
@@ -168,7 +220,7 @@ function coverStyle(mark) {
     left: x / sheetSize.width * 100 + '%', top: y / sheetSize.height * 100 + '%',
     width: width / sheetSize.width * 100 + '%', height: height / sheetSize.height * 100 + '%',
     '--colour': mark.colour,
-    '--writing': Math.min(height / lines * .6, 16) / sheetSize.width * 100 + 'cqw',
+    '--writing': Math.min(height / lines * (props.words ? .7 : .6), props.words ? 40 : 16) / sheetSize.width * 100 + 'cqw',
   }
 }
 function clearAnswers() { captures.value.forEach(mark => { mark.answer = '' }) }
@@ -194,7 +246,7 @@ async function download() {
       if (mark.mode === 'Highlight') {
         target.drawRectangle({ ...box(points), color: rgb(1,.82,0), opacity: .35 })
       } else if (mark.mode === 'Rectangle') {
-        target.drawRectangle({ ...box(points), borderColor: pdfColour(mark.colour), borderWidth: 2 / view.userUnit })
+        target.drawRectangle({ ...box(points), borderColor: pdfColour(mark.colour), borderWidth: (props.words ? 1.2 : 2) / view.userUnit })
       } else {
         for (let i = 1; i < points.length; i++) {
           const [x,y] = points[i-1], [a,b] = points[i]
@@ -217,8 +269,9 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
 <template>
   <main class="page annotator">
     <RouterLink to="/private-booking-management">← Booking management</RouterLink>
-    <h1>PDF annotator</h1>
-    <p>Open a PDF, mark the page, and download your annotated copy. Your file stays in this browser tab.</p>
+    <h1>PDF annotator<template v-if="words"> 2</template></h1>
+    <p v-if="words">Open a PDF, click the words you want to practise, then hide them and type them back. Your file stays in this browser tab. <RouterLink to="/ideas/pdf-annotator">Draw rectangles instead</RouterLink></p>
+    <p v-else>Open a PDF, mark the page, and download your annotated copy. Your file stays in this browser tab. <RouterLink to="/ideas/pdf-annotator-v2">Try version 2: click words to hide them</RouterLink></p>
     <input ref="input" hidden type="file" accept=".pdf,application/pdf" @change="openFile">
     <div class="tools">
       <button :disabled="busy" @click="input.click()">Open PDF</button>
@@ -232,25 +285,30 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
       <span>Page {{ page }} of {{ count }}</span>
       <button :disabled="page === count" @click="navigate(page+1)">Next</button>
       <template v-if="!covered">
-      <button v-for="tool in ['Highlight','Pen','Rectangle']" :key="tool" :aria-pressed="mode === tool" @click="mode = tool">{{ tool }}</button>
-      <div v-if="mode === 'Rectangle'" class="colours" role="group" aria-label="Rectangle colour">
+      <button v-for="tool in tools" :key="tool" :aria-pressed="mode === tool" @click="mode = tool">{{ tool }}</button>
+      <div v-if="mode === boxTool" class="colours" role="group" aria-label="Outline colour">
         <button v-for="[label, hex] in colours" :key="hex" class="swatch" :style="{ background: hex }" :aria-label="label" :title="label" :aria-pressed="colour === hex" @click="colour = hex"></button>
         <label>Custom <input v-model="colour" type="color"></label>
       </div>
       <button :disabled="!marks.length" @click="redoStack.push(marks.pop())">Undo</button>
       <button :disabled="!redoStack.length" @click="marks.push(redoStack.pop())">Redo</button>
       </template>
-      <button v-if="captures.length" :aria-pressed="covered" @click="covered = !covered">{{ covered ? 'Uncover' : 'Cover' }} rectangles</button>
+      <button v-if="captures.length" :aria-pressed="covered" @click="covered = !covered">{{ words ? (covered ? 'Show selection' : 'Hide selection') : (covered ? 'Uncover rectangles' : 'Cover rectangles') }}</button>
       <template v-if="covered">
         <button @click="clearAnswers">Clear answers</button>
         <span role="status">{{ correct }} of {{ captures.length }} correct</span>
       </template>
-      <button v-if="captures.length" :aria-expanded="panelOpen" aria-controls="selections" @click="panelOpen = !panelOpen">{{ panelOpen ? 'Hide' : 'Show' }} selections ({{ captures.length }})</button>
+      <button v-if="words || captures.length" :aria-expanded="panelOpen" aria-controls="selections" @click="panelOpen = !panelOpen">{{ panelOpen ? 'Hide' : 'Show' }} {{ words ? 'list' : 'selections' }} ({{ captures.length }})</button>
       <button :disabled="!marks.length" @click="download">Download annotated PDF</button>
     </fieldset>
-    <div v-show="count" class="workspace" :class="{ 'with-selections': panelOpen && captures.length }">
-    <section v-if="panelOpen && captures.length" id="selections" class="captures" aria-label="Selections">
+    <div v-if="words && pageWords && !covered" class="tools">
+      <span role="status">{{ pageWords.status }}</span>
+      <button v-if="!pageWords.busy && !pageWords.scanned" @click="rescan">Words wrong or missing? Read the page image</button>
+    </div>
+    <div v-show="count" class="workspace" :class="{ 'with-selections': showPanel }">
+    <section v-if="showPanel" id="selections" class="captures" aria-label="Selections">
       <h2>Selections</h2>
+      <p v-if="!captures.length">Click a word on the page to select it. Click it again to deselect it.</p>
       <ol>
         <li v-for="(mark, i) in captures" :key="i" :class="{ active: mark === active }" :style="{ borderLeftColor: mark.colour }">
           <button class="selection" :disabled="busy" :aria-current="mark === active" title="Go to this rectangle" @click="showSelection(mark)">
@@ -272,18 +330,22 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
     </section>
     <div ref="sheet" class="sheet">
       <canvas ref="canvas" aria-label="PDF page preview"></canvas>
-      <svg v-if="viewport" :class="{ locked: covered }" :viewBox="'0 0 ' + viewport.width + ' ' + viewport.height" preserveAspectRatio="none"
+      <svg v-if="viewport" :class="{ locked: covered || mode === 'Select words' }" :viewBox="'0 0 ' + viewport.width + ' ' + viewport.height" preserveAspectRatio="none"
         aria-label="Draw on the page" @pointerdown="begin" @pointermove="move" @pointerup="finish" @pointercancel="finish">
         <template v-for="(mark,i) in visible" :key="i">
           <rect v-if="mark.mode === 'Highlight'" v-bind="box(mark.points)" fill="#ffd100" opacity=".35"/>
-          <rect v-else-if="mark.mode === 'Rectangle'" v-bind="box(mark.points)" :class="{ 'active-rectangle': mark === active }" :visibility="covered && mark.capture ? 'hidden' : 'visible'" :fill="mark === active && panelOpen ? mark.colour : 'none'" fill-opacity=".15" :stroke="mark.colour" stroke-width="2"/>
+          <rect v-else-if="mark.mode === 'Rectangle'" v-bind="box(mark.points)" :class="{ 'active-rectangle': mark === active }" :visibility="covered && mark.capture ? 'hidden' : 'visible'" :fill="words || (mark === active && panelOpen) ? mark.colour : 'none'" :fill-opacity="words ? .25 : .15" :stroke="mark.colour" :stroke-width="words ? 1.2 : 2"/>
           <polyline v-else :points="mark.points.map(p => p.join(',')).join(' ')" fill="none" stroke="#1f408c" stroke-width="2"/>
         </template>
+        <g v-if="words && mode === boxTool && !covered">
+          <rect v-for="(word, i) in pageWords?.items" :key="i" class="word" v-bind="word.box" rx="1.5" tabindex="0" role="button"
+            :aria-label="word.text" :aria-pressed="!!wordMark(i)" @click="toggleWord(word, i)" @keydown.enter.space.prevent="toggleWord(word, i)"/>
+        </g>
       </svg>
       <template v-if="covered && viewport">
-        <div v-for="mark in covers" :key="captures.indexOf(mark)" class="cover" :class="{ correct: isCorrect(mark), 'active-cover': mark === active }" :style="coverStyle(mark)">
+        <div v-for="mark in covers" :key="captures.indexOf(mark)" class="cover" :class="{ word: words, correct: isCorrect(mark), 'active-cover': mark === active }" :style="coverStyle(mark)">
           <textarea v-model="mark.answer" :aria-label="'Your text for selection ' + (captures.indexOf(mark) + 1)" :title="mark.capture.text ? '' : 'No text was found here to compare with'"
-            autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" @focus="active = mark"></textarea>
+            autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" :rows="words ? 1 : 2" @keydown.enter="words && $event.preventDefault()" @focus="active = mark"></textarea>
           <span v-if="isCorrect(mark)" class="tick" role="img" aria-label="Correct">✓</span>
         </div>
       </template>
@@ -308,9 +370,15 @@ button:disabled { cursor: default; }
 canvas { display: block; width: 100%; }
 svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
 svg.locked { touch-action: auto; cursor: default; }
+.word { fill: transparent; stroke: #5b7f9e; stroke-width: .6; cursor: pointer; pointer-events: all; outline: none; }
+.word:hover { fill: #1f5fd1; fill-opacity: .15; }
+.word:focus-visible { stroke: #28543e; stroke-width: 1.6; }
 .cover { position: absolute; background: white; border: 2px solid var(--colour); }
 .cover textarea { display: block; width: 100%; height: 100%; padding: 0 .3em; border: 0; background: none; color: inherit; resize: none; line-height: 1.3; font-size: max(11px, var(--writing)); }
 .cover textarea:focus-visible { outline: 2px solid #28543e; outline-offset: 2px; }
+.cover.word { border-width: 1px; }
+.cover.word textarea { padding: 0 1px; overflow: hidden; white-space: nowrap; line-height: 1.2; font-size: max(9px, var(--writing)); }
+.cover.word .tick { top: -.5rem; right: -.5rem; width: .9rem; height: .9rem; font-size: .6rem; }
 .cover.correct { border-color: #12803c; box-shadow: 0 0 0 1px #12803c; }
 .tick { position: absolute; top: -.7rem; right: -.7rem; display: grid; place-items: center; width: 1.3rem; height: 1.3rem; border-radius: 50%; background: #12803c; color: white; font-size: .85rem; line-height: 1; pointer-events: none; }
 .captures { order: 1; }
