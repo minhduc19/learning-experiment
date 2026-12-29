@@ -11,7 +11,7 @@ import ToolIcon from '../components/ToolIcon.vue'
 import { matches } from '../utils/answers'
 import { readInk } from '../utils/handwriting'
 import { removeSaved, saveAll, savedDocuments, savedFile } from '../utils/library'
-import { prepare, recognise } from '../utils/ocr'
+import { basic, engineName, engines, loadEngine } from '../utils/ocr'
 import { editPdf, insertPdfs } from '../utils/pdfEdit'
 import { embeddedText, screenshot } from '../utils/pdfRegion'
 import { embeddedWords, scannedWords } from '../utils/pdfWords'
@@ -44,7 +44,7 @@ const correct = computed(() => captures.value.filter(isCorrect).length)
 // Larger covers go first so a rectangle inside another stays clickable.
 const coversOn = number => captures.value.filter(m => m.page === number)
   .sort((a, b) => props.words ? a.order - b.order : area(b) - area(a))
-// Page number → { items, status, scanned }.
+// Page number → { items, status, scanned, engine }.
 const found = ref({})
 const pageWords = computed(() => found.value[page.value])
 const reading = computed(() => Object.entries(found.value).find(([, entry]) => entry.busy && entry.scanned))
@@ -266,32 +266,52 @@ onBeforeRouteLeave(() => !unsaved.value || confirm(leaving))
 function warnUnsaved(event) { if (unsaved.value) event.preventDefault() }
 
 // Words stored in the PDF are found by themselves. Reading a page image is slow, so it waits for the button.
-async function findWords(number, scan = false) {
-  if (!props.words || (found.value[number] && !scan)) return
-  const task = documentTask, item = current.value, entries = found.value
-  entries[number] = { items: [], status: 'Finding words…', scanned: scan, busy: true, progress: null }
+// Returns whether the page was read. `scan` is the OCR engine to use on the page image.
+async function findWords(number, scan = null) {
+  if (!props.words || (found.value[number] && !scan)) return false
+  const task = documentTask, item = current.value, entries = found.value, before = entries[number]
+  entries[number] = { items: [], status: 'Finding words…', scanned: !!scan, engine: scan, busy: true, progress: null, stage: '' }
   const result = entries[number]
   try {
     const pdfPage = await (await task.promise).getPage(number)
-    const items = scan ? await scannedWords(pdfPage, progress => { result.progress = progress }) : await embeddedWords(pdfPage)
+    const items = scan ? await scannedWords(pdfPage, scan, (progress, stage = '') => { Object.assign(result, { progress, stage }) }) : await embeddedWords(pdfPage)
     result.items = items
     if (scan) item.dirty = true
-    result.status = items.length ? `${items.length} words found.` + (scan ? ' Read from the image, so check for mistakes.' : '')
+    result.status = items.length ? `${items.length} words found.` + (scan ? ` Read from the image with ${engineName(scan)} OCR, so check for mistakes.` : '')
       : scan ? 'No words found on this page.' : 'This page has no text of its own. Press OCR to read it.'
-  } catch {
+  } catch (problem) {
+    if (scan) console.error(problem)
     // Closing the PDF ends its work; look again when it is next opened.
-    if (task !== documentTask) { delete entries[number]; return }
+    if (task !== documentTask) {
+      if (scan && before) entries[number] = before
+      else delete entries[number]
+      return false
+    }
+    if (scan) {
+      // Keep the words the page had, so another engine can be tried.
+      entries[number] = before || { items: [], status: 'Press OCR to read this page.', scanned: false }
+      error.value = `Page ${number} could not be read with ${engineName(scan)} OCR. (${problem?.message || problem})`
+      return false
+    }
     result.status = 'The words on this page could not be read. Press OCR to try again.'
   }
   result.busy = false
+  return true
 }
-function readPage() {
+// The first reading of a page uses the basic engine; after that the reader chooses.
+function pressOcr(event) {
   const number = page.value
+  if (pageWords.value?.scanned) openMenu('ocr', event, { title: `Read page ${number} again with`, used: pageWords.value.engine || basic, choose: id => readPage(number, id) })
+  else readPage(number, basic)
+}
+async function readPage(number, engine) {
   if (marks.value.some(m => m.capture && m.page === number) && !confirm('Read this page again and clear its selected words?')) return
+  const item = current.value
+  showWords.value = true
+  // Selections go only once there are new words to replace them.
+  if (!await findWords(number, engine) || item !== current.value) return
   marks.value = marks.value.filter(m => !m.capture || m.page !== number)
   redoStack.value = []
-  showWords.value = true
-  findWords(number, true)
 }
 function chooseTool(tool) {
   mode.value = tool
@@ -371,10 +391,31 @@ async function capture(mark) {
     result.text = text
     if (!text) {
       result.status = 'No text in the PDF here. Reading the image…'
-      result.text = await recognise(picture)
+      result.text = await (await loadEngine(basic)).text(picture)
+      result.engine = basic
     }
     result.status = text ? '' : result.text ? 'Read from the image. Check it for mistakes.' : 'No text found in this area.'
   } catch { result.status = 'This area could not be read.' }
+}
+function chooseCaptureOcr(mark, event) {
+  openMenu('ocr', event, { title: 'Read this picture again with', used: mark.capture.engine, choose: id => readCapture(mark, id) })
+}
+async function readCapture(mark, engine) {
+  const result = mark.capture
+  result.busy = true
+  result.status = `Reading with ${engineName(engine)}…`
+  try {
+    const picture = new Image()
+    picture.src = result.image
+    await picture.decode()
+    const text = await (await loadEngine(engine)).text(picture, (part, stage) => { result.status = `${stage || `Reading with ${engineName(engine)}`}… ${Math.round(part * 100)}%` })
+    if (text) Object.assign(result, { text, engine, copied: false })
+    result.status = text ? `Read from the image with ${engineName(engine)} OCR. Check it for mistakes.` : `${engineName(engine)} OCR found no text here.`
+  } catch (problem) {
+    console.error(problem)
+    result.status = `${engineName(engine)} OCR could not read this. (${problem?.message || problem})`
+  }
+  result.busy = false
 }
 async function showSelection(mark) {
   active.value = mark
@@ -422,23 +463,29 @@ function chooseAnswerMode(choice) {
   if (choice !== 'Handwrite') return
   // Handwriting is checked from the list.
   panelOpen.value = true
-  prepare()
+  loadEngine(basic).then(engine => engine.prepare())
 }
 function resetCheck(mark) {
   mark.check = null
   mark.revealed = false
   mark.known = false
 }
-async function checkInk(mark) {
-  mark.check = { status: 'Reading…', busy: true }
+function chooseInkOcr(mark, event) {
+  openMenu('ocr', event, { title: 'Check this writing again with', used: mark.check.engine, choose: id => checkInk(mark, id) })
+}
+async function checkInk(mark, engine = basic) {
+  mark.check = { status: engine === basic ? 'Reading…' : `Reading with ${engineName(engine)}…`, busy: true, engine }
   // Changing the ink replaces mark.check, which discards this result.
   const check = mark.check
   try {
-    const { text, correct } = await readInk(mark.ink, mark.capture.text)
+    const { text, correct } = await readInk(mark.ink, mark.capture.text, engine, (part, stage) => { check.status = `${stage}… ${Math.round(part * 100)}%` })
     if (mark.check !== check) return
     mark.known = correct
     check.status = correct ? '' : text ? `✗ Read as “${text}”` : 'Not readable. Write larger.'
-  } catch { check.status = 'Check failed. Try again.' }
+  } catch (problem) {
+    console.error(problem)
+    check.status = 'Check failed. Try again.'
+  }
   check.busy = false
 }
 function undoInk(mark) {
@@ -607,9 +654,10 @@ function holdStill(event) {
 }
 
 const menu = ref(null)
-function openMenu(name, event) {
+function openMenu(name, event, details = {}) {
   const { left, bottom } = event.currentTarget.getBoundingClientRect()
-  menu.value = { name, style: { left: Math.max(8, Math.min(left, innerWidth - 280)) + 'px', top: bottom + 10 + 'px' } }
+  const height = name === 'ocr' ? 90 + engines.length * 80 : 0
+  menu.value = { name, ...details, style: { left: Math.max(8, Math.min(left, innerWidth - 300)) + 'px', top: Math.max(8, Math.min(bottom + 10, innerHeight - height)) + 'px' } }
 }
 
 const html = document.documentElement
@@ -678,7 +726,7 @@ function leaveApp() {
         <i></i>
         <template v-if="!covered">
           <template v-if="words">
-            <button class="labelled" :title="pageWords?.scanned ? 'Read this page again (OCR)' : 'Read this page (OCR)'" aria-label="OCR this page" :disabled="!!pageWords?.busy" @click="readPage"><ToolIcon name="scan"/><span class="label">OCR</span></button>
+            <button class="labelled" :class="{ choices: pageWords?.scanned }" :title="pageWords?.scanned ? 'Read this page again: choose how' : 'Read this page (OCR)'" aria-label="OCR this page" :aria-haspopup="pageWords?.scanned ? 'true' : null" :aria-expanded="pageWords?.scanned ? menu?.name === 'ocr' : null" :disabled="!!pageWords?.busy" @click="pressOcr"><ToolIcon name="scan"/><span class="label">OCR</span></button>
             <button :title="showWords ? 'Hide word boxes' : 'Show word boxes'" aria-label="Word boxes" :aria-pressed="showWords" @click="showWords = !showWords"><ToolIcon name="boxes"/></button>
             <i></i>
           </template>
@@ -714,6 +762,12 @@ function leaveApp() {
         <button v-for="[label, hex] in colours" :key="hex" class="swatch" :style="{ background: hex }" :aria-label="label" :title="label" :aria-pressed="colour === hex" @click="colour = hex; chooseTool(boxTool); menu = null"></button>
         <label>Custom <input v-model="colour" type="color"></label>
       </div>
+      <div v-else-if="menu.name === 'ocr'" class="menu engines" :style="menu.style" role="group" :aria-label="menu.title">
+        <strong>{{ menu.title }}</strong>
+        <button v-for="engine in engines" :key="engine.id" :aria-pressed="menu.used === engine.id" @click="menu.choose(engine.id); menu = null">
+          <span>{{ engine.name }}<em v-if="menu.used === engine.id"> · used last</em><small>{{ engine.detail }}</small></span>
+        </button>
+      </div>
       <nav v-else class="menu" :style="menu.style" aria-label="More">
         <strong v-if="name">{{ name }}</strong>
         <button v-if="count" :disabled="busy" @click="menu = null; download()"><ToolIcon name="download"/>Download annotated PDF</button>
@@ -745,6 +799,7 @@ function leaveApp() {
                 <div v-if="handwriting" class="ink-actions">
                   <button title="Undo stroke" aria-label="Undo" :disabled="!mark.ink.length" @click="undoInk(mark)"><ToolIcon name="undo"/></button>
                   <button title="Clear writing" aria-label="Clear" :disabled="!mark.ink.length" @click="clearInk(mark)"><ToolIcon name="clear"/></button>
+                  <button class="choices" title="Check again: choose how" aria-label="Check again with another OCR" :disabled="!mark.check || mark.check.busy || mark.known" @click="chooseInkOcr(mark, $event)"><ToolIcon name="scan"/></button>
                   <button v-if="mark.known" disabled>Correct</button>
                   <button v-else-if="!mark.check || mark.check.busy" class="primary" :disabled="!mark.ink.length || !mark.capture.text || !!mark.check" @click="checkInk(mark)">Check</button>
                   <button v-else-if="!mark.revealed" class="primary" @click="mark.revealed = true">Show answer</button>
@@ -757,6 +812,7 @@ function leaveApp() {
                 <textarea v-if="mark.capture.text" v-model="mark.capture.text" :aria-label="'Text in selection ' + (i + 1)" rows="3" @input="mark.capture.copied = false"></textarea>
                 <div class="capture-actions">
                   <button v-if="mark.capture.text" @click="copyText($event, mark.capture)">{{ mark.capture.copied ? 'Copied' : 'Copy text' }}</button>
+                  <button v-if="mark.capture.image && (mark.capture.engine || !mark.capture.text)" aria-label="Read this picture again" :disabled="mark.capture.busy" @click="chooseCaptureOcr(mark, $event)">Read again…</button>
                   <a v-if="mark.capture.image" :href="mark.capture.image" :download="name.replace(/\.pdf$/i, '') + '-selection-' + (i + 1) + '.png'">Save screenshot</a>
                 </div>
               </div>
@@ -808,7 +864,7 @@ function leaveApp() {
         <p v-else-if="busy" role="status">Working…</p>
         <p v-else-if="notice" role="status">{{ notice }} <button v-if="undoInsert" @click="undoInsertion">Undo</button></p>
         <template v-else>
-          <span role="status">Reading page {{ reading[0] }}…</span>
+          <span role="status">{{ reading[1].stage || 'Reading page ' + reading[0] }}…</span>
           <!-- Without a value the bar shows activity while the reader loads. -->
           <progress :value="reading[1].progress ?? undefined" max="1" aria-label="Reading the page image"></progress>
           <span v-if="reading[1].progress !== null" aria-hidden="true">{{ Math.round(reading[1].progress * 100) }}%</span>
@@ -855,6 +911,13 @@ button:disabled { cursor: default; opacity: .4; }
 .menu button:not(.swatch) { display: flex; align-items: center; gap: .5rem; min-height: 2.4rem; padding: 0; border: 0; background: none; color: inherit; text-align: left; }
 .menu strong { overflow-wrap: anywhere; }
 .menu a, .captures a { color: #9dbcff; }
+.menu.engines button { padding: .5rem .7rem; background: #2f2f36; border-radius: .5rem; }
+.menu.engines button[aria-pressed=true] { box-shadow: inset 0 0 0 1px #6f95ee; }
+.menu.engines em { color: #9dbcff; font-style: normal; }
+.menu.engines small { display: block; margin-top: .15rem; color: #b4b4be; }
+/* A small corner mark shows that pressing opens a list. */
+.choices { position: relative; }
+.choices::after { content: ''; position: absolute; right: .3rem; bottom: .3rem; border: .2rem solid; border-color: transparent currentColor currentColor transparent; }
 .menu.colours { grid-auto-flow: column; align-items: center; }
 .colours label { display: flex; align-items: center; gap: .4rem; }
 .colours .swatch { width: 1.9rem; height: 1.9rem; padding: 0; border: 2px solid #232328; border-radius: 50%; box-shadow: 0 0 0 1px #6a6a75; }
@@ -908,9 +971,9 @@ button:disabled { cursor: default; opacity: .4; }
 .list-pad { max-height: 14rem; border-radius: .35rem; background: white; }
 .captures footer button, .capture-actions button, .ink-actions button { min-height: 2.4rem; padding: .3rem .7rem; color: inherit; background: #34343b; border: 1px solid #4a4a54; border-radius: .4rem; }
 .capture-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
-.ink-actions { display: grid; grid-template-columns: 2.75rem 2.75rem 1fr; gap: .4rem; }
+.ink-actions { display: grid; grid-template-columns: repeat(3, 2.3rem) minmax(0, 1fr); gap: .3rem; }
 .ink-actions button { display: grid; place-items: center; height: 2.6rem; padding: 0; white-space: nowrap; }
-.ink-actions .primary { background: #3d6fe0; border-color: #3d6fe0; color: white; }
+.ink-actions .primary { padding: 0 .4rem; font-size: .85rem; line-height: 1.15; white-space: normal; background: #3d6fe0; border-color: #3d6fe0; color: white; }
 
 .toast { position: absolute; left: 50%; bottom: 1.25rem; z-index: 1; transform: translateX(-50%); display: flex; align-items: center; gap: .75rem; max-width: calc(100% - 2rem); padding: .7rem 1.1rem; background: #232328; border: 1px solid #44444d; border-radius: .7rem; box-shadow: 0 8px 24px #0008; }
 .toast p { margin: 0; }

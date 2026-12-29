@@ -8,6 +8,8 @@ RUN --mount=type=secret,id=proxy_ca \
     npm ci
 COPY apps/frontend ./apps/frontend
 RUN npm run build
+# Nginx sends these smaller copies, which matters most for the OCR models.
+RUN find apps/frontend/dist/assets -name '*.onnx' -o -name '*.wasm' | xargs gzip -9k
 
 FROM nginx:stable-alpine
 COPY --chmod=644 apps/frontend/nginx.conf /etc/nginx/conf.d/default.conf

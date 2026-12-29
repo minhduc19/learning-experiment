@@ -3,6 +3,9 @@ import vue from '@vitejs/plugin-vue'
 
 export default defineConfig({
   plugins: [vue()],
+  worker: { format: 'es' },
+  // Loaded only when OCR is used; preparing them early avoids a page reload in development.
+  optimizeDeps: { include: ['onnxruntime-web/wasm', 'tesseract.js'] },
   build: { rollupOptions: { output: {
     // Nginx has no MIME type for .mjs, so browsers block the PDF worker. Emit it as .js.
     // Tesseract needs its language file to keep its exact name.
