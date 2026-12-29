@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { PDFDocument, rgb } from 'pdf-lib'
+import { matches } from '../utils/answers'
 import { embeddedText, screenshot } from '../utils/pdfRegion'
 
 GlobalWorkerOptions.workerSrc = workerUrl
@@ -15,6 +16,11 @@ const busy = ref(false), error = ref('')
 let bytes, documentTask, disposed = false, pointer = null
 const captures = computed(() => marks.value.filter(m => m.capture))
 const panelOpen = ref(false), active = ref(null), sheet = ref(null)
+const covered = ref(false)
+const correct = computed(() => captures.value.filter(isCorrect).length)
+// Larger covers go first so a rectangle inside another stays clickable.
+const covers = computed(() => captures.value.filter(m => m.page === page.value)
+  .sort((a, b) => area(b) - area(a)))
 const imageUrls = []
 const visible = computed(() => [...marks.value, stroke.value].filter(m => m?.page === page.value))
 
@@ -56,6 +62,7 @@ async function openFile(event) {
     name.value = file.name
     marks.value = []
     active.value = null
+    covered.value = false
     panelOpen.value = false
     releaseImages()
     redoStack.value = []
@@ -82,7 +89,7 @@ function point(event) {
   ]
 }
 function begin(event) {
-  if (busy.value || pointer !== null || event.button !== 0) return
+  if (busy.value || covered.value || pointer !== null || event.button !== 0) return
   event.currentTarget.setPointerCapture(event.pointerId)
   pointer = event.pointerId
   const start = point(event)
@@ -144,8 +151,27 @@ async function showSelection(mark) {
   if (mark.page !== page.value) await navigate(mark.page)
   if (mark.page !== page.value) return
   await nextTick()
-  sheet.value.querySelector('.active-rectangle')?.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' })
+  const target = sheet.value.querySelector(covered.value ? '.active-cover' : '.active-rectangle')
+  target?.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' })
+  if (covered.value) target?.querySelector('textarea').focus({ preventScroll: true })
 }
+function isCorrect(mark) { return matches(mark.answer || '', mark.capture.text) }
+function area(mark) {
+  const { width, height } = box(mark.points)
+  return width * height
+}
+function coverStyle(mark) {
+  const { x, y, width, height } = box(mark.points), sheetSize = viewport.value
+  // Size the writing to roughly match the text being covered.
+  const lines = Math.max(1, mark.capture.text.split('\n').length)
+  return {
+    left: x / sheetSize.width * 100 + '%', top: y / sheetSize.height * 100 + '%',
+    width: width / sheetSize.width * 100 + '%', height: height / sheetSize.height * 100 + '%',
+    '--colour': mark.colour,
+    '--writing': Math.min(height / lines * .6, 16) / sheetSize.width * 100 + 'cqw',
+  }
+}
+function clearAnswers() { captures.value.forEach(mark => { mark.answer = '' }) }
 function releaseImages() { imageUrls.splice(0).forEach(url => URL.revokeObjectURL(url)) }
 function copyText(event, result) {
   // The Clipboard API is unavailable on plain HTTP, so copy the selected field.
@@ -205,6 +231,7 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
       <button :disabled="page === 1" @click="navigate(page-1)">Previous</button>
       <span>Page {{ page }} of {{ count }}</span>
       <button :disabled="page === count" @click="navigate(page+1)">Next</button>
+      <template v-if="!covered">
       <button v-for="tool in ['Highlight','Pen','Rectangle']" :key="tool" :aria-pressed="mode === tool" @click="mode = tool">{{ tool }}</button>
       <div v-if="mode === 'Rectangle'" class="colours" role="group" aria-label="Rectangle colour">
         <button v-for="[label, hex] in colours" :key="hex" class="swatch" :style="{ background: hex }" :aria-label="label" :title="label" :aria-pressed="colour === hex" @click="colour = hex"></button>
@@ -212,6 +239,12 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
       </div>
       <button :disabled="!marks.length" @click="redoStack.push(marks.pop())">Undo</button>
       <button :disabled="!redoStack.length" @click="marks.push(redoStack.pop())">Redo</button>
+      </template>
+      <button v-if="captures.length" :aria-pressed="covered" @click="covered = !covered">{{ covered ? 'Uncover' : 'Cover' }} rectangles</button>
+      <template v-if="covered">
+        <button @click="clearAnswers">Clear answers</button>
+        <span role="status">{{ correct }} of {{ captures.length }} correct</span>
+      </template>
       <button v-if="captures.length" :aria-expanded="panelOpen" aria-controls="selections" @click="panelOpen = !panelOpen">{{ panelOpen ? 'Hide' : 'Show' }} selections ({{ captures.length }})</button>
       <button :disabled="!marks.length" @click="download">Download annotated PDF</button>
     </fieldset>
@@ -222,9 +255,10 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
         <li v-for="(mark, i) in captures" :key="i" :class="{ active: mark === active }" :style="{ borderLeftColor: mark.colour }">
           <button class="selection" :disabled="busy" :aria-current="mark === active" title="Go to this rectangle" @click="showSelection(mark)">
             <small>{{ i + 1 }} · Page {{ mark.page }}</small>
-            <span>{{ mark.capture.text || mark.capture.status || 'No text' }}</span>
+            <span v-if="covered">{{ isCorrect(mark) ? '✓ ' + mark.capture.text : mark.answer ? 'Not matching yet' : 'Covered' }}</span>
+            <span v-else>{{ mark.capture.text || mark.capture.status || 'No text' }}</span>
           </button>
-          <div v-if="mark === active" class="selection-details">
+          <div v-if="mark === active && !covered" class="selection-details">
             <img v-if="mark.capture.image" :src="mark.capture.image" :alt="'Screenshot of selection ' + (i + 1)">
             <p v-if="mark.capture.text && mark.capture.status" role="status">{{ mark.capture.status }}</p>
             <textarea v-if="mark.capture.text" v-model="mark.capture.text" :aria-label="'Text in selection ' + (i + 1)" rows="4" @input="mark.capture.copied = false"></textarea>
@@ -238,14 +272,21 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
     </section>
     <div ref="sheet" class="sheet">
       <canvas ref="canvas" aria-label="PDF page preview"></canvas>
-      <svg v-if="viewport" :viewBox="'0 0 ' + viewport.width + ' ' + viewport.height" preserveAspectRatio="none"
+      <svg v-if="viewport" :class="{ locked: covered }" :viewBox="'0 0 ' + viewport.width + ' ' + viewport.height" preserveAspectRatio="none"
         aria-label="Draw on the page" @pointerdown="begin" @pointermove="move" @pointerup="finish" @pointercancel="finish">
         <template v-for="(mark,i) in visible" :key="i">
           <rect v-if="mark.mode === 'Highlight'" v-bind="box(mark.points)" fill="#ffd100" opacity=".35"/>
-          <rect v-else-if="mark.mode === 'Rectangle'" v-bind="box(mark.points)" :class="{ 'active-rectangle': mark === active }" :fill="mark === active && panelOpen ? mark.colour : 'none'" fill-opacity=".15" :stroke="mark.colour" stroke-width="2"/>
+          <rect v-else-if="mark.mode === 'Rectangle'" v-bind="box(mark.points)" :class="{ 'active-rectangle': mark === active }" :visibility="covered && mark.capture ? 'hidden' : 'visible'" :fill="mark === active && panelOpen ? mark.colour : 'none'" fill-opacity=".15" :stroke="mark.colour" stroke-width="2"/>
           <polyline v-else :points="mark.points.map(p => p.join(',')).join(' ')" fill="none" stroke="#1f408c" stroke-width="2"/>
         </template>
       </svg>
+      <template v-if="covered && viewport">
+        <div v-for="mark in covers" :key="captures.indexOf(mark)" class="cover" :class="{ correct: isCorrect(mark), 'active-cover': mark === active }" :style="coverStyle(mark)">
+          <textarea v-model="mark.answer" :aria-label="'Your text for selection ' + (captures.indexOf(mark) + 1)" :title="mark.capture.text ? '' : 'No text was found here to compare with'"
+            autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" @focus="active = mark"></textarea>
+          <span v-if="isCorrect(mark)" class="tick" role="img" aria-label="Correct">✓</span>
+        </div>
+      </template>
     </div>
     </div>
   </main>
@@ -263,9 +304,15 @@ button:disabled { cursor: default; }
 .colours input { width: 2.4rem; height: 1.9rem; padding: 0; cursor: pointer; }
 .annotator { max-width: 80rem; }
 .workspace { display: grid; gap: 1.5rem; align-items: start; }
-.sheet { position: relative; width: 100%; max-width: 54rem; margin: 0 auto; box-shadow: 0 2px 12px #0002; }
+.sheet { container-type: inline-size; position: relative; width: 100%; max-width: 54rem; margin: 0 auto; box-shadow: 0 2px 12px #0002; }
 canvas { display: block; width: 100%; }
 svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+svg.locked { touch-action: auto; cursor: default; }
+.cover { position: absolute; background: white; border: 2px solid var(--colour); }
+.cover textarea { display: block; width: 100%; height: 100%; padding: 0 .3em; border: 0; background: none; color: inherit; resize: none; line-height: 1.3; font-size: max(11px, var(--writing)); }
+.cover textarea:focus-visible { outline: 2px solid #28543e; outline-offset: 2px; }
+.cover.correct { border-color: #12803c; box-shadow: 0 0 0 1px #12803c; }
+.tick { position: absolute; top: -.7rem; right: -.7rem; display: grid; place-items: center; width: 1.3rem; height: 1.3rem; border-radius: 50%; background: #12803c; color: white; font-size: .85rem; line-height: 1; pointer-events: none; }
 .captures { order: 1; }
 .captures h2 { margin: 0; font-size: 1.1rem; }
 .captures ol { list-style: none; margin: .75rem 0 0; padding: 0; display: grid; gap: .6rem; }
