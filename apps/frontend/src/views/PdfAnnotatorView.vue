@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { PDFDocument, rgb } from 'pdf-lib'
@@ -14,6 +14,7 @@ const marks = ref([]), redoStack = ref([]), stroke = ref(null)
 const busy = ref(false), error = ref('')
 let bytes, documentTask, disposed = false, pointer = null
 const captures = computed(() => marks.value.filter(m => m.capture))
+const panelOpen = ref(false), active = ref(null), sheet = ref(null)
 const imageUrls = []
 const visible = computed(() => [...marks.value, stroke.value].filter(m => m?.page === page.value))
 
@@ -54,6 +55,8 @@ async function openFile(event) {
     count.value = doc.numPages
     name.value = file.name
     marks.value = []
+    active.value = null
+    panelOpen.value = false
     releaseImages()
     redoStack.value = []
   } catch {
@@ -117,6 +120,8 @@ async function capture(mark) {
   const area = box(mark.points), task = documentTask
   if (area.width < 4 || area.height < 4) return
   mark.capture = { image: '', text: '', status: 'Reading text…', copied: false }
+  active.value = mark
+  panelOpen.value = true
   const result = mark.capture
   try {
     const pdfPage = await (await task.promise).getPage(mark.page)
@@ -133,6 +138,13 @@ async function capture(mark) {
     }
     result.status = text ? '' : result.text ? 'Read from the image. Check it for mistakes.' : 'No text found in this area.'
   } catch { result.status = 'This area could not be read.' }
+}
+async function showSelection(mark) {
+  active.value = mark
+  if (mark.page !== page.value) await navigate(mark.page)
+  if (mark.page !== page.value) return
+  await nextTick()
+  sheet.value.querySelector('.active-rectangle')?.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' })
 }
 function releaseImages() { imageUrls.splice(0).forEach(url => URL.revokeObjectURL(url)) }
 function copyText(event, result) {
@@ -200,36 +212,41 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
       </div>
       <button :disabled="!marks.length" @click="redoStack.push(marks.pop())">Undo</button>
       <button :disabled="!redoStack.length" @click="marks.push(redoStack.pop())">Redo</button>
+      <button v-if="captures.length" :aria-expanded="panelOpen" aria-controls="selections" @click="panelOpen = !panelOpen">{{ panelOpen ? 'Hide' : 'Show' }} selections ({{ captures.length }})</button>
       <button :disabled="!marks.length" @click="download">Download annotated PDF</button>
     </fieldset>
-    <div v-show="count" class="workspace">
-    <div class="sheet">
+    <div v-show="count" class="workspace" :class="{ 'with-selections': panelOpen && captures.length }">
+    <section v-if="panelOpen && captures.length" id="selections" class="captures" aria-label="Selections">
+      <h2>Selections</h2>
+      <ol>
+        <li v-for="(mark, i) in captures" :key="i" :class="{ active: mark === active }" :style="{ borderLeftColor: mark.colour }">
+          <button class="selection" :disabled="busy" :aria-current="mark === active" title="Go to this rectangle" @click="showSelection(mark)">
+            <small>{{ i + 1 }} · Page {{ mark.page }}</small>
+            <span>{{ mark.capture.text || mark.capture.status || 'No text' }}</span>
+          </button>
+          <div v-if="mark === active" class="selection-details">
+            <img v-if="mark.capture.image" :src="mark.capture.image" :alt="'Screenshot of selection ' + (i + 1)">
+            <p v-if="mark.capture.text && mark.capture.status" role="status">{{ mark.capture.status }}</p>
+            <textarea v-if="mark.capture.text" v-model="mark.capture.text" :aria-label="'Text in selection ' + (i + 1)" rows="4" @input="mark.capture.copied = false"></textarea>
+            <div class="capture-actions">
+              <button v-if="mark.capture.text" @click="copyText($event, mark.capture)">{{ mark.capture.copied ? 'Copied' : 'Copy text' }}</button>
+              <a v-if="mark.capture.image" :href="mark.capture.image" :download="name.replace(/\.pdf$/i, '') + '-selection-' + (i + 1) + '.png'">Save screenshot</a>
+            </div>
+          </div>
+        </li>
+      </ol>
+    </section>
+    <div ref="sheet" class="sheet">
       <canvas ref="canvas" aria-label="PDF page preview"></canvas>
       <svg v-if="viewport" :viewBox="'0 0 ' + viewport.width + ' ' + viewport.height" preserveAspectRatio="none"
         aria-label="Draw on the page" @pointerdown="begin" @pointermove="move" @pointerup="finish" @pointercancel="finish">
         <template v-for="(mark,i) in visible" :key="i">
           <rect v-if="mark.mode === 'Highlight'" v-bind="box(mark.points)" fill="#ffd100" opacity=".35"/>
-          <rect v-else-if="mark.mode === 'Rectangle'" v-bind="box(mark.points)" fill="none" :stroke="mark.colour" stroke-width="2"/>
+          <rect v-else-if="mark.mode === 'Rectangle'" v-bind="box(mark.points)" :class="{ 'active-rectangle': mark === active }" :fill="mark === active && panelOpen ? mark.colour : 'none'" fill-opacity=".15" :stroke="mark.colour" stroke-width="2"/>
           <polyline v-else :points="mark.points.map(p => p.join(',')).join(' ')" fill="none" stroke="#1f408c" stroke-width="2"/>
         </template>
       </svg>
     </div>
-    <section class="captures" aria-label="Rectangle captures">
-      <h2>Captured areas</h2>
-      <p v-if="!captures.length">Draw a rectangle to capture that area and read its text.</p>
-      <ol v-else>
-        <li v-for="(mark, i) in captures" :key="i" :style="{ borderColor: mark.colour }">
-          <strong>Rectangle {{ i + 1 }} · page {{ mark.page }}</strong>
-          <img v-if="mark.capture.image" :src="mark.capture.image" :alt="'Screenshot of rectangle ' + (i + 1)">
-          <p v-if="mark.capture.status" role="status">{{ mark.capture.status }}</p>
-          <textarea v-if="mark.capture.text" v-model="mark.capture.text" :aria-label="'Text in rectangle ' + (i + 1)" rows="5" @input="mark.capture.copied = false"></textarea>
-          <div class="capture-actions">
-            <button v-if="mark.capture.text" @click="copyText($event, mark.capture)">{{ mark.capture.copied ? 'Copied' : 'Copy text' }}</button>
-            <a v-if="mark.capture.image" :href="mark.capture.image" :download="name.replace(/\.pdf$/i, '') + '-rectangle-' + (i + 1) + '.png'">Save screenshot</a>
-          </div>
-        </li>
-      </ol>
-    </section>
     </div>
   </main>
 </template>
@@ -249,15 +266,23 @@ button:disabled { cursor: default; }
 .sheet { position: relative; width: 100%; max-width: 54rem; margin: 0 auto; box-shadow: 0 2px 12px #0002; }
 canvas { display: block; width: 100%; }
 svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+.captures { order: 1; }
 .captures h2 { margin: 0; font-size: 1.1rem; }
-.captures ol { list-style: none; margin: .75rem 0 0; padding: 0; display: grid; gap: 1rem; }
-.captures li { display: grid; gap: .5rem; padding: .75rem; background: white; border: 1px solid; border-left-width: 5px; border-radius: .5rem; }
-.captures li p { margin: 0; font-size: .85rem; }
-.captures img { max-width: 100%; max-height: 14rem; justify-self: start; border: 1px solid #dce6dc; }
+.captures ol { list-style: none; margin: .75rem 0 0; padding: 0; display: grid; gap: .6rem; }
+.captures li { background: white; border: 1px solid #dce6dc; border-left: 5px solid; border-radius: .5rem; overflow: hidden; }
+.captures li.active { box-shadow: 0 0 0 2px #28543e; }
+.captures .selection { display: block; width: 100%; padding: .6rem .75rem; border: 0; background: none; color: inherit; text-align: left; }
+.captures .selection:hover { background: #eef4f0; }
+.captures .selection:focus-visible { outline-offset: -3px; }
+.selection small { display: block; color: #54685f; }
+.selection span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
+.selection-details { display: grid; gap: .5rem; padding: 0 .75rem .75rem; }
+.selection-details p { margin: 0; font-size: .85rem; }
+.captures img { max-width: 100%; max-height: 10rem; justify-self: start; border: 1px solid #dce6dc; }
 .captures textarea { width: 100%; resize: vertical; }
 .capture-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 @media (min-width: 64rem) {
-  .workspace { grid-template-columns: minmax(0, 1fr) 20rem; }
-  .captures { position: sticky; top: 1rem; max-height: calc(100vh - 2rem); overflow-y: auto; }
+  .with-selections { grid-template-columns: 18rem minmax(0, 1fr); }
+  .captures { order: 0; position: sticky; top: 1rem; max-height: calc(100vh - 2rem); overflow-y: auto; padding: 3px; }
 }
 </style>
