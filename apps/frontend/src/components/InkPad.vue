@@ -1,10 +1,6 @@
-<script>
-// Once a stylus is used, touches are treated as a resting palm.
-let penSeen = false
-</script>
-
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
+import { isPalm, startWriting, stopWriting } from '../utils/pen'
 
 // Pads given the same strokes and size show the same ink, whatever their size on screen.
 const props = defineProps({ strokes: { type: Array, required: true }, width: Number, height: Number })
@@ -24,8 +20,8 @@ function point(event) {
   return [Math.max(0, Math.min(width, x)), Math.max(0, Math.min(height, y))]
 }
 function begin(event) {
-  if (event.pointerType === 'pen') penSeen = true
-  if (pointer !== null || event.button !== 0 || (penSeen && event.pointerType === 'touch')) return
+  if (isPalm(event) || pointer !== null || event.button !== 0) return
+  startWriting()
   svg.value.setPointerCapture(event.pointerId)
   pointer = event.pointerId
   toPad = svg.value.getScreenCTM().inverse()
@@ -40,13 +36,17 @@ function move(event) {
   props.strokes.at(-1)?.push(...(events.length ? events : [event]).map(point))
 }
 function finish(event) {
-  if (pointer === event.pointerId) pointer = null
+  if (pointer !== event.pointerId) return
+  pointer = null
+  stopWriting(event)
 }
+onBeforeUnmount(() => { if (pointer !== null) stopWriting() })
 </script>
 
 <template>
+  <!-- Cancelling touches stops scrolling, and stops Scribble taking Apple Pencil strokes. -->
   <svg ref="svg" class="ink" role="img" :viewBox="`0 0 ${space.width} ${space.height}`"
-    @pointerdown="begin" @pointermove="move" @pointerup="finish" @pointercancel="finish">
+    @pointerdown="begin" @pointermove="move" @pointerup="finish" @pointercancel="finish" @touchstart.prevent @touchmove.prevent>
     <polyline v-for="(stroke, i) in strokes" :key="i" :points="stroke.map(p => p.join(',')).join(' ')"
       fill="none" stroke="#1f408c" :stroke-width="space.height * .05" stroke-linecap="round" stroke-linejoin="round"/>
   </svg>

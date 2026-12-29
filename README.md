@@ -5,6 +5,7 @@ FastAPI + Vue app with two tools:
 - `/private-booking-management`: bookings, checkouts, cleaners, listings, CSV
   import, PDF merging and database backups. See [booking management](docs/booking-management.md).
 - `/ideas/pdf-annotator`: highlight, draw and add coloured rectangles on a PDF, then download the copy. Each rectangle also captures a screenshot and the text under it, listed in a side panel that links back to the rectangle; scanned pages use English text recognition. Cover the rectangles to type or handwrite their text from memory, on the page or in the side panel; both show the same answer. Typing is checked as you go. For handwriting, Check reads the ink in the browser and compares it; clear, separate letters work best, and you can overrule a misreading. Version 2 at `/ideas/pdf-annotator-v2` boxes every word on the page, so you click the words to hide instead of drawing.
+  The tool fills the window, with zoom and full screen; scrolling pauses while you write with a pen.
   Files stay in the browser.
 
 All other addresses open booking management. **The booking pages and API have no
