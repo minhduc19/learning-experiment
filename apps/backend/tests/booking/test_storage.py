@@ -83,3 +83,31 @@ assert client.get('/cleaners/', params=params).json() == []
 assert client.get('/cleaners/?booking_db=missing').status_code == 404
 assert client.get('/database/download', params={'booking_db': '../booking'}).status_code == 400
 ''')
+
+def test_choose_current_or_backup_file_to_download(tmp_path):
+    run(tmp_path, '''
+import sqlite3
+from app.booking.database import DB_PATH
+def cleaners(content):
+    copy = DB_PATH.parent / 'copy.sqlite'
+    copy.write_bytes(content)
+    with sqlite3.connect(copy) as db:
+        return [row[0] for row in db.execute('SELECT name FROM cleaners')]
+empty = client.get('/database/download').content
+client.post('/cleaners/', json={'name': 'Before replacement'})
+upload = {'file': ('booking.db', empty)}
+backup = client.post('/database/upload', files=upload).json()['backup']
+client.post('/database/upload?save_as=Guesthouse', files=upload)
+named_backup = client.post('/database/upload?booking_db=Guesthouse', files=upload).json()['backup']
+files = client.get('/api/booking/database/files').json()
+assert [f['file'] for f in files] == [DB_PATH.name, backup, 'databases/Guesthouse.db', 'databases/' + named_backup]
+assert [f['database'] for f in files] == ['default', 'default', 'Guesthouse', 'Guesthouse']
+assert files[0]['backup_created_at'] is None and files[1]['backup_created_at'].startswith('20')
+for f in files:
+    response = client.get('/api/booking/database/download', params={'file': f['file']})
+    assert response.status_code == 200
+    assert cleaners(response.content) == (['Before replacement'] if f['file'] == backup else [])
+assert f'filename="{backup}.db"' in client.get('/database/download', params={'file': backup}).headers['content-disposition']
+for bad in ('', 'missing.db', '../booking.db', str(DB_PATH), DB_PATH.name + '.lock', 'copy.sqlite'):
+    assert client.get('/database/download', params={'file': bad}).status_code == 404, bad
+''')

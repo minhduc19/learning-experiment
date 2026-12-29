@@ -23,7 +23,7 @@ All original endpoints remain available, with identical methods and request/resp
 | Cleaning sessions | GET/POST/DELETE `/cleaning-sessions/`; GET/PATCH/DELETE `/cleaning-sessions/{session_id}`; POST `/cleaning-sessions/{session_id}/add-booking/{confirmation_code}` |
 | Listing metadata | GET/POST `/listing-metadata/`; GET/PATCH/DELETE `/listing-metadata/{metadata_id}` |
 | Users | GET/POST `/users/`; GET/PATCH/DELETE `/users/{user_id}` |
-| Database | GET `/database/download`; POST `/database/upload` |
+| Database | GET `/database/options`, `/database/files`, `/database/download`; POST `/database/upload` |
 | Documents | POST `/documents/merge-download` |
 | Pages | GET `/index-checkout`, `/index-bookings`, `/index-cleaner`, `/index-listing-metadata`, `/index-upload`, `/index-documents`; original API root at GET `/api/booking/` |
 
@@ -33,4 +33,4 @@ Vite and production Nginx proxy both the legacy API paths and namespaced paths. 
 
 Run `PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest apps/backend/tests/booking -q` with `BOOKING_SQLITE_PATH` pointing to a disposable path. The imported reference tests use an isolated in-memory database. Storage tests run separate processes with temporary SQLite files to verify process restart persistence, replacement, backup recovery, download and rejected uploads.
 
-On `/booking-database`, choose **Add a separate database** to import a compatible SQLite file under a unique name. The active database selector applies to booking operations in the current tab and survives refresh. Named files live in the `databases/` directory beside the default SQLite file. Snapshots and restores target the selected database. API requests without the optional `booking_db` query parameter continue using the default.
+On `/booking-database`, choose **Add a separate database** to import a compatible SQLite file under a unique name. The active database selector applies to booking operations in the current tab and survives refresh. Named files live in the `databases/` directory beside the default SQLite file. Restores target the selected database. The download menu lists every current database and automatic backup; `GET /database/download?file=` accepts the IDs returned by `GET /database/files`. API requests without the optional `booking_db` query parameter continue using the default.

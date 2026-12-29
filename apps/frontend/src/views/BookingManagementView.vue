@@ -16,8 +16,25 @@ const current = computed(() => pages.find(p => route.path === '/' + p[0]))
 const file = ref(null), busy = ref(false), error = ref(''), success = ref(''), confirm = ref(false)
 const databases = ref([]), active = ref('default'), uploadMode = ref('add'), newName = ref('')
 try { active.value = sessionStorage.getItem('booking.database') || 'default' } catch {}
+const files = ref([]), downloadFile = ref('')
+const downloadUrl = computed(() => '/api/booking/database/download?file=' + encodeURIComponent(downloadFile.value))
+function chooseActiveFile() {
+  downloadFile.value = files.value.find(f => f.database === active.value && !f.backup_created_at)?.file || files.value[0]?.file || ''
+}
+async function loadFiles() {
+  const response = await fetch('/api/booking/database/files', { cache: 'no-store' })
+  if (!response.ok) throw new Error('Could not load database files.')
+  files.value = await response.json()
+  chooseActiveFile()
+}
+function fileLabel(f) {
+  const size = f.size < 1024 * 1024 ? Math.ceil(f.size / 1024) + ' KB' : (f.size / 1024 / 1024).toFixed(1) + ' MB'
+  const version = f.backup_created_at ? 'backup from ' + new Date(f.backup_created_at).toLocaleString() : 'current'
+  return `${f.database} · ${version} (${size})`
+}
 function selectDatabase(name) {
   active.value = name
+  chooseActiveFile()
   try { sessionStorage.setItem('booking.database', name) } catch {}
   confirm.value = false
   success.value = ''
@@ -29,6 +46,7 @@ watch(() => route.path, async path => {
     const response = await fetch('/api/booking/database/options', { cache: 'no-store' })
     if (!response.ok) throw new Error('Could not load available databases.')
     databases.value = await response.json()
+    await loadFiles()
   } catch (e) { error.value = e.message }
 }, { immediate: true })
 const selectedQuery = computed(() => 'booking_db=' + encodeURIComponent(active.value))
@@ -50,6 +68,7 @@ async function replaceDatabase() {
       success.value = `${result.message}. Previous database saved as ${result.backup}.`
     }
     confirm.value = false
+    await loadFiles()
   } catch (e) { error.value = e.message } finally { busy.value = false }
 }
 </script>
@@ -77,9 +96,14 @@ async function replaceDatabase() {
             <option v-if="!databases.includes(active)" :value="active">{{ active }}</option>
             <option v-for="name in databases" :key="name" :value="name">{{ name }}</option>
           </select>
-          <p>Your selection applies to booking pages, CSV imports and snapshots in this tab.</p>
+          <p>Your selection applies to booking pages and CSV imports in this tab.</p>
         </article>
-        <article class="database-panel"><h2>Download a snapshot</h2><p>Download a consistent copy of all booking data, including cleaners, sessions, listings and users.</p><a class="booking-primary" :href="'/api/booking/database/download?' + selectedQuery">Download SQLite database ↓</a></article>
+        <article class="database-panel"><h2>Download a database</h2><p>Choose a current database or an automatic backup. Each file includes bookings, cleaners, sessions, listings and users.</p>
+          <label for="download-file">Database file</label>
+          <select id="download-file" v-model="downloadFile" :disabled="!files.length">
+            <option v-for="f in files" :key="f.file" :value="f.file">{{ fileLabel(f) }}</option>
+          </select>
+          <a v-if="downloadFile" class="booking-primary" :href="downloadUrl">Download SQLite database ↓</a></article>
         <article class="database-panel"><h2>Import a SQLite database</h2><form @submit.prevent="replaceDatabase">
           <label for="upload-mode">Import action</label>
           <select id="upload-mode" v-model="uploadMode" :disabled="busy" @change="confirm = false">
