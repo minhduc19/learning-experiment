@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { PDFDocument, rgb } from 'pdf-lib'
+import { embeddedText, screenshot } from '../utils/pdfRegion'
 
 GlobalWorkerOptions.workerSrc = workerUrl
 const input = ref(null), canvas = ref(null), viewport = shallowRef(null)
@@ -12,6 +13,8 @@ const colour = ref(colours[0][1])
 const marks = ref([]), redoStack = ref([]), stroke = ref(null)
 const busy = ref(false), error = ref('')
 let bytes, documentTask, disposed = false, pointer = null
+const captures = computed(() => marks.value.filter(m => m.capture))
+const imageUrls = []
 const visible = computed(() => [...marks.value, stroke.value].filter(m => m?.page === page.value))
 
 async function render(doc, number) {
@@ -51,6 +54,7 @@ async function openFile(event) {
     count.value = doc.numPages
     name.value = file.name
     marks.value = []
+    releaseImages()
     redoStack.value = []
   } catch {
     next?.destroy()
@@ -95,6 +99,7 @@ function finish(event) {
     if (mark.points.some(([a,b]) => a !== x || b !== y)) {
       marks.value.push(mark)
       redoStack.value = []
+      if (mark.mode === 'Rectangle') capture(marks.value.at(-1))
     }
   }
   pointer = null
@@ -105,6 +110,35 @@ function pdfColour(hex) {
 }
 function box([[x,y],[a,b]]) {
   return { x: Math.min(x,a), y: Math.min(y,b), width: Math.abs(x-a), height: Math.abs(y-b) }
+}
+
+// Screenshot the page under a rectangle and read the text it covers.
+async function capture(mark) {
+  const area = box(mark.points), task = documentTask
+  if (area.width < 4 || area.height < 4) return
+  mark.capture = { image: '', text: '', status: 'Reading text…', copied: false }
+  const result = mark.capture
+  try {
+    const pdfPage = await (await task.promise).getPage(mark.page)
+    const [picture, text] = await Promise.all([screenshot(pdfPage, area), embeddedText(pdfPage, area)])
+    const blob = await new Promise(resolve => picture.toBlob(resolve))
+    if (disposed || task !== documentTask) return
+    result.image = URL.createObjectURL(blob)
+    imageUrls.push(result.image)
+    result.text = text
+    if (!text) {
+      result.status = 'No text in the PDF here. Reading the image…'
+      const { recognise } = await import('../utils/ocr')
+      result.text = await recognise(picture)
+    }
+    result.status = text ? '' : result.text ? 'Read from the image. Check it for mistakes.' : 'No text found in this area.'
+  } catch { result.status = 'This area could not be read.' }
+}
+function releaseImages() { imageUrls.splice(0).forEach(url => URL.revokeObjectURL(url)) }
+function copyText(event, result) {
+  // The Clipboard API is unavailable on plain HTTP, so copy the selected field.
+  event.currentTarget.closest('li').querySelector('textarea').select()
+  result.copied = document.execCommand('copy')
 }
 
 async function download() {
@@ -139,7 +173,7 @@ async function download() {
   } catch { error.value = 'Could not export this PDF. Your marks are still here.' }
   finally { busy.value = false }
 }
-onBeforeUnmount(() => { disposed = true; documentTask?.destroy() })
+onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy() })
 </script>
 
 <template>
@@ -168,7 +202,8 @@ onBeforeUnmount(() => { disposed = true; documentTask?.destroy() })
       <button :disabled="!redoStack.length" @click="marks.push(redoStack.pop())">Redo</button>
       <button :disabled="!marks.length" @click="download">Download annotated PDF</button>
     </fieldset>
-    <div v-show="count" class="sheet">
+    <div v-show="count" class="workspace">
+    <div class="sheet">
       <canvas ref="canvas" aria-label="PDF page preview"></canvas>
       <svg v-if="viewport" :viewBox="'0 0 ' + viewport.width + ' ' + viewport.height" preserveAspectRatio="none"
         aria-label="Draw on the page" @pointerdown="begin" @pointermove="move" @pointerup="finish" @pointercancel="finish">
@@ -178,6 +213,23 @@ onBeforeUnmount(() => { disposed = true; documentTask?.destroy() })
           <polyline v-else :points="mark.points.map(p => p.join(',')).join(' ')" fill="none" stroke="#1f408c" stroke-width="2"/>
         </template>
       </svg>
+    </div>
+    <section class="captures" aria-label="Rectangle captures">
+      <h2>Captured areas</h2>
+      <p v-if="!captures.length">Draw a rectangle to capture that area and read its text.</p>
+      <ol v-else>
+        <li v-for="(mark, i) in captures" :key="i" :style="{ borderColor: mark.colour }">
+          <strong>Rectangle {{ i + 1 }} · page {{ mark.page }}</strong>
+          <img v-if="mark.capture.image" :src="mark.capture.image" :alt="'Screenshot of rectangle ' + (i + 1)">
+          <p v-if="mark.capture.status" role="status">{{ mark.capture.status }}</p>
+          <textarea v-if="mark.capture.text" v-model="mark.capture.text" :aria-label="'Text in rectangle ' + (i + 1)" rows="5" @input="mark.capture.copied = false"></textarea>
+          <div class="capture-actions">
+            <button v-if="mark.capture.text" @click="copyText($event, mark.capture)">{{ mark.capture.copied ? 'Copied' : 'Copy text' }}</button>
+            <a v-if="mark.capture.image" :href="mark.capture.image" :download="name.replace(/\.pdf$/i, '') + '-rectangle-' + (i + 1) + '.png'">Save screenshot</a>
+          </div>
+        </li>
+      </ol>
+    </section>
     </div>
   </main>
 </template>
@@ -192,7 +244,20 @@ button:disabled { cursor: default; }
 .colours .swatch { width: 1.9rem; height: 1.9rem; padding: 0; border: 2px solid white; border-radius: 50%; box-shadow: 0 0 0 1px #bfcec6; }
 .colours .swatch[aria-pressed=true] { box-shadow: 0 0 0 3px #28543e; }
 .colours input { width: 2.4rem; height: 1.9rem; padding: 0; cursor: pointer; }
-.sheet { position: relative; max-width: 54rem; margin: auto; box-shadow: 0 2px 12px #0002; }
+.annotator { max-width: 80rem; }
+.workspace { display: grid; gap: 1.5rem; align-items: start; }
+.sheet { position: relative; width: 100%; max-width: 54rem; margin: 0 auto; box-shadow: 0 2px 12px #0002; }
 canvas { display: block; width: 100%; }
 svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+.captures h2 { margin: 0; font-size: 1.1rem; }
+.captures ol { list-style: none; margin: .75rem 0 0; padding: 0; display: grid; gap: 1rem; }
+.captures li { display: grid; gap: .5rem; padding: .75rem; background: white; border: 1px solid; border-left-width: 5px; border-radius: .5rem; }
+.captures li p { margin: 0; font-size: .85rem; }
+.captures img { max-width: 100%; max-height: 14rem; justify-self: start; border: 1px solid #dce6dc; }
+.captures textarea { width: 100%; resize: vertical; }
+.capture-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
+@media (min-width: 64rem) {
+  .workspace { grid-template-columns: minmax(0, 1fr) 20rem; }
+  .captures { position: sticky; top: 1rem; max-height: calc(100vh - 2rem); overflow-y: auto; }
+}
 </style>
