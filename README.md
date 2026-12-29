@@ -6,7 +6,7 @@ FastAPI + Vue app with two tools:
   import, PDF merging and database backups. See [booking management](docs/booking-management.md).
 - `/ideas/pdf-annotator`: highlight, draw and add coloured rectangles on a PDF, then download the copy. Each rectangle also captures a screenshot and the text under it, listed in a side panel that links back to the rectangle; scanned pages use English text recognition. Cover the rectangles to type or handwrite their text from memory, on the page or in the side panel; both show the same answer. Typing is checked as you go. For handwriting, Check reads the ink in the browser and compares it; clear, separate letters work best, and you can overrule a misreading. Version 2 at `/ideas/pdf-annotator-v2` boxes every word on the page, so you click the words to hide instead of drawing.
   The tool fills the window, with zoom and full screen; scrolling pauses while you write with a pen.
-  Scroll through all pages, jump with the contents or page thumbnails, and work on several PDFs. In version 2, scanned pages are read when you press OCR. Save all keeps the PDFs and annotations in this browser only (IndexedDB); they are not copied to other devices.
+  Scroll through all pages, jump with the contents or page thumbnails, insert other PDFs between pages, and switch between several PDFs. In version 2, scanned pages are read when you press OCR. Save all keeps the PDFs and annotations in this browser only (IndexedDB); they are not copied to other devices.
   Files stay in the browser.
 
 All other addresses open booking management. **The booking pages and API have no

@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import { PDFDocument, rgb } from 'pdf-lib'
+import { rgb } from '@cantoo/pdf-lib'
 import { onBeforeRouteLeave } from 'vue-router'
 import InkPad from '../components/InkPad.vue'
 import PdfLibrary from '../components/PdfLibrary.vue'
@@ -12,6 +12,7 @@ import { matches } from '../utils/answers'
 import { readInk } from '../utils/handwriting'
 import { removeSaved, saveAll, savedDocuments, savedFile } from '../utils/library'
 import { prepare, recognise } from '../utils/ocr'
+import { editPdf, insertPdfs } from '../utils/pdfEdit'
 import { embeddedText, screenshot } from '../utils/pdfRegion'
 import { embeddedWords, scannedWords } from '../utils/pdfWords'
 import { isPalm, penSeen, startWriting, stopWriting, writing } from '../utils/pen'
@@ -32,7 +33,11 @@ const marks = ref([]), redoStack = ref([]), stroke = ref(null)
 const busy = ref(false), error = ref(''), notice = ref('')
 let documentTask, disposed = false, pointer = null
 const captures = computed(() => marks.value.filter(m => m.capture))
-const panelOpen = ref(false), active = ref(null)
+// Only one side bar is open at a time: 'library', 'selections' or none.
+const side = ref(null)
+const sideOpen = which => computed({ get: () => side.value === which, set: open => { if (open) side.value = which; else if (side.value === which) side.value = null } })
+const panelOpen = sideOpen('selections'), libraryOpen = sideOpen('library')
+const active = ref(null)
 const covered = ref(false), answerMode = ref('Type'), panel = ref(null)
 const handwriting = computed(() => answerMode.value === 'Handwrite')
 const correct = computed(() => captures.value.filter(isCorrect).length)
@@ -57,12 +62,19 @@ function stash() {
   Object.assign(shelf.get(current.value.id), { marks: marks.value, found: found.value })
   current.value.page = page.value
 }
+// Where chosen files go: after this page of the open PDF, or null to open them separately.
+let insertAfter = null
+function pick(after = null) {
+  insertAfter = after
+  input.value.click()
+}
 async function addFiles(event) {
   const files = [...event.target.files]
   event.target.value = ''
   // The saved library may still be loading.
   await restoring
   if (!files.length || busy.value) return
+  if (insertAfter !== null && pdf.value) return insertFiles(files, insertAfter)
   for (const file of files) {
     // crypto.randomUUID is unavailable on plain HTTP.
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2)
@@ -72,13 +84,73 @@ async function addFiles(event) {
     if (!await openDocument(item)) forget(item)
   }
 }
+// Insert the pages of other PDFs, moving later annotations along with their pages.
+async function insertFiles(files, after) {
+  const item = current.value, entry = shelf.get(item.id), opened = []
+  busy.value = true
+  error.value = ''
+  undoInsert.value = null
+  let added = 0, combined
+  try {
+    for (const file of files) {
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      const task = getDocument({ data: bytes.slice(), isEvalSupported: false, useSystemFonts: true })
+      opened.push({ bytes, task })
+      task.onPassword = () => { error.value = `“${file.name}” needs a password. Insert an unprotected copy.`; task.destroy() }
+      try { opened.at(-1).pdf = await task.promise }
+      catch { error.value ||= `“${file.name}” could not be opened.`; return }
+      added += opened.at(-1).pdf.numPages
+    }
+    combined = (await insertPdfs(entry.bytes, pdf.value, opened, after)).bytes
+  } catch { error.value = 'These pages could not be inserted. Your PDF is unchanged.' }
+  finally {
+    opened.forEach(({ task }) => task.destroy())
+    busy.value = false
+  }
+  if (!combined || disposed) return
+  // Pages still being read start again after the move.
+  const settled = Object.entries(plain(found.value)).filter(([, words]) => !words.busy)
+  const before = { bytes: entry.bytes, marks: plain(marks.value), found: Object.fromEntries(settled) }
+  const moved = page => Number(page) > after ? Number(page) + added : Number(page)
+  const state = {
+    bytes: combined,
+    marks: plain(marks.value).map(mark => ({ ...mark, page: moved(mark.page) })),
+    found: Object.fromEntries(settled.map(([number, words]) => [moved(number), words])),
+  }
+  if (!await replacePages(item, state, after + 1)) return replacePages(item, before, Math.max(1, after))
+  notify(`${added} ${added === 1 ? 'page' : 'pages'} inserted`, () => replacePages(item, before, Math.max(1, after)))
+}
+async function replacePages(item, state, show) {
+  const entry = shelf.get(item.id)
+  entry.bytes = state.bytes
+  marks.value = state.marks
+  found.value = state.found
+  item.dirty = item.changed = true
+  if (!await openDocument(item, true)) return false
+  goTo(show)
+  return true
+}
+const undoInsert = shallowRef(null)
+let noticeTimer
+function notify(text, undo = null) {
+  clearTimeout(noticeTimer)
+  notice.value = text
+  undoInsert.value = undo
+  noticeTimer = setTimeout(() => { notice.value = ''; undoInsert.value = null }, undo ? 10000 : 2500)
+}
+function undoInsertion() {
+  const undo = undoInsert.value
+  notice.value = ''
+  undoInsert.value = null
+  undo()
+}
 function forget(item) {
   documents.value = documents.value.filter(other => other.id !== item.id)
   shelf.delete(item.id)
 }
-async function openDocument(item) {
+async function openDocument(item, again = false) {
   if (busy.value) return false
-  if (current.value?.id === item.id) return true
+  if (current.value?.id === item.id && !again) return true
   busy.value = true
   error.value = ''
   let next
@@ -102,13 +174,13 @@ async function openDocument(item) {
     redoStack.value = []
     active.value = null
     covered.value = false
-    panelOpen.value ||= props.words
+    if (!side.value && props.words) panelOpen.value = true
     name.value = item.name
     count.value = doc.numPages
     sizes.value = views
     pdf.value = doc
     // Saved files can be read again, so only the one on screen stays in memory.
-    if (before?.stored && shelf.has(before.id)) shelf.get(before.id).bytes = null
+    if (before?.stored && !before.changed && before.id !== item.id && shelf.has(before.id)) shelf.get(before.id).bytes = null
     await nextTick()
     old?.destroy()
     goTo(Math.min(item.page, doc.numPages))
@@ -152,7 +224,7 @@ async function save() {
     const entries = items.map(item => {
       const { bytes, marks, found } = shelf.get(item.id)
       return {
-        bytes: item.stored ? null : bytes,
+        bytes: item.stored && !item.changed ? null : bytes,
         details: {
           id: item.id, name: item.name, added: item.added, page: item.page, openedAt: item.id === current.value?.id ? Date.now() : 0,
           tool: props.words ? 'words' : 'rectangles',
@@ -164,9 +236,8 @@ async function save() {
     // Edits made while saving mark the PDF as unsaved again.
     for (const item of items) item.dirty = false
     await saveAll(entries)
-    for (const item of items) item.stored = true
-    notice.value = 'Saved in this browser'
-    setTimeout(() => { notice.value = '' }, 2500)
+    for (const item of items) Object.assign(item, { stored: true, changed: false })
+    notify('Saved in this browser')
   } catch (problem) {
     for (const item of items) item.dirty = true
     error.value = problem?.name === 'QuotaExceededError' ? 'Not saved: this browser has no room left for these PDFs.' : 'Not saved: this browser did not allow it. Private windows often block saving.'
@@ -292,7 +363,7 @@ async function capture(mark) {
   try {
     const pdfPage = await (await task.promise).getPage(mark.page)
     const [picture, text] = await Promise.all([screenshot(pdfPage, area), embeddedText(pdfPage, area)])
-    if (disposed || task !== documentTask) return
+    if (disposed || task !== documentTask) { result.status = 'This area was not read. Draw it again.'; return }
     result.image = picture.toDataURL()
     result.text = text
     if (!text) {
@@ -413,26 +484,28 @@ async function download() {
   busy.value = true
   error.value = ''
   try {
-    const output = await PDFDocument.load(shelf.get(current.value.id).bytes)
-    const source = await documentTask.promise
-    const views = new Map()
-    for (const mark of marks.value) {
-      if (!views.has(mark.page)) views.set(mark.page, (await source.getPage(mark.page)).getViewport({ scale: 1 }))
-      const view = views.get(mark.page)
-      const target = output.getPage(mark.page - 1)
-      const points = mark.points.map(([x,y]) => view.convertToPdfPoint(x,y))
-      if (mark.mode === 'Highlight') {
-        target.drawRectangle({ ...box(points), color: rgb(1,.82,0), opacity: .35 })
-      } else if (mark.mode === 'Rectangle') {
-        target.drawRectangle({ ...box(points), borderColor: pdfColour(mark.colour), borderWidth: (props.words ? 1.2 : 2) / view.userUnit })
-      } else {
-        for (let i = 1; i < points.length; i++) {
-          const [x,y] = points[i-1], [a,b] = points[i]
-          target.drawLine({ start: {x,y}, end: {x:a,y:b}, thickness: 2 / view.userUnit, color: rgb(.12,.25,.55) })
+    const source = pdf.value
+    const { bytes, asPictures } = await editPdf(shelf.get(current.value.id).bytes, source, async (output, asPictures) => {
+      const views = new Map()
+      for (const mark of marks.value) {
+        if (!views.has(mark.page)) views.set(mark.page, (await source.getPage(mark.page)).getViewport({ scale: 1 }))
+        const view = views.get(mark.page), unit = asPictures ? 1 : view.userUnit
+        const target = output.getPage(mark.page - 1)
+        const points = mark.points.map(([x,y]) => asPictures ? [x, view.height - y] : view.convertToPdfPoint(x,y))
+        if (mark.mode === 'Highlight') {
+          target.drawRectangle({ ...box(points), color: rgb(1,.82,0), opacity: .35 })
+        } else if (mark.mode === 'Rectangle') {
+          target.drawRectangle({ ...box(points), borderColor: pdfColour(mark.colour), borderWidth: (props.words ? 1.2 : 2) / unit })
+        } else {
+          for (let i = 1; i < points.length; i++) {
+            const [x,y] = points[i-1], [a,b] = points[i]
+            target.drawLine({ start: {x,y}, end: {x:a,y:b}, thickness: 2 / unit, color: rgb(.12,.25,.55) })
+          }
         }
       }
-    }
-    const url = URL.createObjectURL(new Blob([await output.save()], { type: 'application/pdf' }))
+    })
+    if (asPictures) notify('Exported as pictures, because this PDF cannot be edited')
+    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }))
     const link = document.createElement('a')
     link.href = url
     link.download = name.value.replace(/\.pdf$/i, '') + '-annotated.pdf'
@@ -489,7 +562,6 @@ function goTo(number, y = 0) {
   look()
 }
 async function goToDestination(dest) {
-  closeOverlay()
   try {
     const doc = pdf.value, target = typeof dest === 'string' ? await doc.getDestination(dest) : dest
     const index = typeof target[0] === 'number' ? target[0] : await doc.getPageIndex(target[0])
@@ -520,10 +592,6 @@ function goToPage(event) {
   if (number >= 1 && number <= count.value && number !== page.value) goTo(number)
   else event.target.value = page.value
 }
-const libraryOpen = ref(false)
-// On narrower screens the library lies over the page, so it closes after a choice.
-function closeOverlay() { if (matchMedia('(max-width: 75rem)').matches) libraryOpen.value = false }
-async function chooseDocument(item) { if (await openDocument(item)) closeOverlay() }
 const still = ref(false)
 const drawing = computed(() => !covered.value && mode.value !== 'Select words')
 // With an Apple Pencil in use, fingers can still scroll the page while a drawing tool is on.
@@ -651,7 +719,7 @@ function leaveApp() {
 
     <div class="workspace">
       <PdfLibrary v-if="libraryOpen" :documents="documents" :current="current?.id" :pdf="pdf" :sizes="sizes" :page="page" :busy="busy"
-        @add="input.click()" @open="chooseDocument" @remove="removeDocument" @go="number => { goTo(number); closeOverlay() }" @go-to="goToDestination"/>
+        @add="pick()" @insert="pick" @open="item => openDocument(item)" @remove="removeDocument" @go="number => goTo(number)" @go-to="goToDestination"/>
       <section v-if="count && panelOpen" id="selections" class="captures" aria-label="Selections">
         <h2>Selections</h2>
         <div ref="panel" class="cards">
@@ -699,7 +767,7 @@ function leaveApp() {
           <h2>PDF annotator<template v-if="words"> 2</template></h2>
           <p v-if="words">Tap the words you want to practise, hide them, then type or handwrite them back.</p>
           <p v-else>Highlight, draw and add rectangles, then cover them and write the text back.</p>
-          <button :disabled="busy" @click="input.click()">Choose a PDF</button>
+          <button :disabled="busy" @click="pick()">Choose a PDF</button>
           <p><small>Your file stays in this browser tab.</small></p>
         </section>
         <div v-if="count" class="pages" :style="{ width: layout.width + 'px', height: layout.height + 'px' }">
@@ -732,7 +800,7 @@ function leaveApp() {
       <div v-if="error || notice || busy || (reading && !covered)" class="toast">
         <p v-if="error" role="alert">{{ error }} <button @click="error = ''">Dismiss</button></p>
         <p v-else-if="busy" role="status">Working…</p>
-        <p v-else-if="notice" role="status">{{ notice }}</p>
+        <p v-else-if="notice" role="status">{{ notice }} <button v-if="undoInsert" @click="undoInsertion">Undo</button></p>
         <template v-else>
           <span role="status">Reading page {{ reading[0] }}…</span>
           <!-- Without a value the bar shows activity while the reader loads. -->
@@ -843,9 +911,6 @@ button:disabled { cursor: default; opacity: .4; }
 .toast button { margin-left: .5rem; }
 progress { width: 14rem; min-width: 4rem; height: .75rem; accent-color: #5b8bf5; }
 
-@media (max-width: 75rem) {
-  .library { position: absolute; inset: 0 auto 0 0; z-index: 2; width: min(20rem, 85%); box-shadow: 8px 0 24px #0009; }
-}
 @media (max-width: 80rem) {
   .toolbar i { margin: 0 .05rem; }
   .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -858,11 +923,11 @@ progress { width: 14rem; min-width: 4rem; height: .75rem; accent-color: #5b8bf5;
   .toolbar select { width: 4.6rem; }
   .page-number { width: 2.6rem; }
   .score { min-width: 4rem; }
-  .captures { width: 17rem; }
+  .captures, .workspace > .library { width: 17rem; }
 }
 @media (max-width: 48rem) { .toolbar .fit-width, .page-count { display: none; } }
 @media (max-width: 40rem) {
   .workspace { flex-direction: column-reverse; }
-  .captures { width: 100%; height: 45%; border-radius: .8rem .8rem 0 0; }
+  .captures, .workspace > .library { width: 100%; height: 45%; border-radius: .8rem .8rem 0 0; }
 }
 </style>

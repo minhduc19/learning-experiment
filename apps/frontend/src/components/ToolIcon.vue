@@ -34,10 +34,10 @@ const icons = {
 </script>
 
 <template>
-  <svg class="icon" :class="name" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons[name]"/></svg>
+  <svg :class="['icon', 'icon-' + name]" viewBox="0 0 24 24" aria-hidden="true"><path :d="icons[name]"/></svg>
 </template>
 
 <style scoped>
 .icon { display: block; width: 1.4rem; height: 1.4rem; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
-.more { stroke-width: 3; }
+.icon-more { stroke-width: 3; }
 </style>
