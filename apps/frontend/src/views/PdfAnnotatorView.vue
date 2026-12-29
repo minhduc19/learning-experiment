@@ -7,6 +7,8 @@ import { PDFDocument, rgb } from 'pdf-lib'
 GlobalWorkerOptions.workerSrc = workerUrl
 const input = ref(null), canvas = ref(null), viewport = shallowRef(null)
 const name = ref(''), page = ref(1), count = ref(0), mode = ref('Highlight')
+const colours = [['Red', '#d92d20'], ['Orange', '#e8730c'], ['Green', '#12803c'], ['Blue', '#1f5fd1'], ['Black', '#111111']]
+const colour = ref(colours[0][1])
 const marks = ref([]), redoStack = ref([]), stroke = ref(null)
 const busy = ref(false), error = ref('')
 let bytes, documentTask, disposed = false, pointer = null
@@ -77,11 +79,11 @@ function begin(event) {
   event.currentTarget.setPointerCapture(event.pointerId)
   pointer = event.pointerId
   const start = point(event)
-  stroke.value = { page: page.value, mode: mode.value, points: [start, start] }
+  stroke.value = { page: page.value, mode: mode.value, points: [start, start], colour: colour.value }
 }
 function move(event) {
   if (pointer !== event.pointerId) return
-  if (stroke.value.mode === 'Highlight') stroke.value.points[1] = point(event)
+  if (stroke.value.mode !== 'Pen') stroke.value.points[1] = point(event)
   else stroke.value.points.push(point(event))
 }
 function finish(event) {
@@ -97,6 +99,9 @@ function finish(event) {
   }
   pointer = null
   stroke.value = null
+}
+function pdfColour(hex) {
+  return rgb(...[1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255))
 }
 function box([[x,y],[a,b]]) {
   return { x: Math.min(x,a), y: Math.min(y,b), width: Math.abs(x-a), height: Math.abs(y-b) }
@@ -116,6 +121,8 @@ async function download() {
       const points = mark.points.map(([x,y]) => view.convertToPdfPoint(x,y))
       if (mark.mode === 'Highlight') {
         target.drawRectangle({ ...box(points), color: rgb(1,.82,0), opacity: .35 })
+      } else if (mark.mode === 'Rectangle') {
+        target.drawRectangle({ ...box(points), borderColor: pdfColour(mark.colour), borderWidth: 2 / view.userUnit })
       } else {
         for (let i = 1; i < points.length; i++) {
           const [x,y] = points[i-1], [a,b] = points[i]
@@ -152,7 +159,11 @@ onBeforeUnmount(() => { disposed = true; documentTask?.destroy() })
       <button :disabled="page === 1" @click="navigate(page-1)">Previous</button>
       <span>Page {{ page }} of {{ count }}</span>
       <button :disabled="page === count" @click="navigate(page+1)">Next</button>
-      <button v-for="tool in ['Highlight','Pen']" :key="tool" :aria-pressed="mode === tool" @click="mode = tool">{{ tool }}</button>
+      <button v-for="tool in ['Highlight','Pen','Rectangle']" :key="tool" :aria-pressed="mode === tool" @click="mode = tool">{{ tool }}</button>
+      <div v-if="mode === 'Rectangle'" class="colours" role="group" aria-label="Rectangle colour">
+        <button v-for="[label, hex] in colours" :key="hex" class="swatch" :style="{ background: hex }" :aria-label="label" :title="label" :aria-pressed="colour === hex" @click="colour = hex"></button>
+        <label>Custom <input v-model="colour" type="color"></label>
+      </div>
       <button :disabled="!marks.length" @click="redoStack.push(marks.pop())">Undo</button>
       <button :disabled="!redoStack.length" @click="marks.push(redoStack.pop())">Redo</button>
       <button :disabled="!marks.length" @click="download">Download annotated PDF</button>
@@ -163,6 +174,7 @@ onBeforeUnmount(() => { disposed = true; documentTask?.destroy() })
         aria-label="Draw on the page" @pointerdown="begin" @pointermove="move" @pointerup="finish" @pointercancel="finish">
         <template v-for="(mark,i) in visible" :key="i">
           <rect v-if="mark.mode === 'Highlight'" v-bind="box(mark.points)" fill="#ffd100" opacity=".35"/>
+          <rect v-else-if="mark.mode === 'Rectangle'" v-bind="box(mark.points)" fill="none" :stroke="mark.colour" stroke-width="2"/>
           <polyline v-else :points="mark.points.map(p => p.join(',')).join(' ')" fill="none" stroke="#1f408c" stroke-width="2"/>
         </template>
       </svg>
@@ -176,6 +188,10 @@ fieldset { border: 1px solid #bfcec6; border-radius: .6rem; padding: 1rem; }
 button { cursor: pointer; padding: .45rem .8rem; }
 button[aria-pressed=true] { background: #28543e; color: white; }
 button:disabled { cursor: default; }
+.colours, .colours label { display: flex; align-items: center; gap: .4rem; }
+.colours .swatch { width: 1.9rem; height: 1.9rem; padding: 0; border: 2px solid white; border-radius: 50%; box-shadow: 0 0 0 1px #bfcec6; }
+.colours .swatch[aria-pressed=true] { box-shadow: 0 0 0 3px #28543e; }
+.colours input { width: 2.4rem; height: 1.9rem; padding: 0; cursor: pointer; }
 .sheet { position: relative; max-width: 54rem; margin: auto; box-shadow: 0 2px 12px #0002; }
 canvas { display: block; width: 100%; }
 svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
