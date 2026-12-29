@@ -4,7 +4,7 @@ FastAPI + Vue app with two tools:
 
 - `/private-booking-management`: bookings, checkouts, cleaners, listings, CSV
   import, PDF merging and database backups. See [booking management](docs/booking-management.md).
-- `/ideas/pdf-annotator`: highlight and draw on a PDF, then download the copy.
+- `/ideas/pdf-annotator`: highlight, draw and add coloured rectangles on a PDF, then download the copy.
   Files stay in the browser.
 
 All other addresses open booking management. **The booking pages and API have no
