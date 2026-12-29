@@ -9,11 +9,9 @@ def test_openapi_is_available_under_api_prefix():
     assert response.status_code == 200
     schema = response.json()
     assert schema['openapi'].startswith('3.')
-    assert '/api/readings' in schema['paths']
-    assert 'post' in schema['paths']['/api/readings']
-    assert 'get' in schema['paths']['/api/readings/{reading_id}']
-    assert '/api/health/db' in schema['paths']
-    assert 'ReadingCreate' in schema['components']['schemas']
+    assert '/api/health' in schema['paths']
+    assert 'get' in schema['paths']['/api/booking/bookings/']
+    assert 'BookingCreate' in schema['components']['schemas']
     assert '/api/docs' not in schema['paths']
     assert '/api/openapi.json' not in schema['paths']
     assert client.get('/openapi.json').json() == schema

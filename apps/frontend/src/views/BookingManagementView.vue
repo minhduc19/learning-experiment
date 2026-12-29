@@ -60,7 +60,7 @@ async function replaceDatabase() {
       <div class="workspace-label">YOUR WORKSPACE</div>
       <RouterLink to="/private-booking-management" class="workspace-link" :class="{ selected: !current }">▦ &nbsp; Overview</RouterLink>
       <RouterLink v-for="p in pages" :key="p[0]" :to="'/' + p[0]" class="workspace-link" :class="{ selected: current?.[0] === p[0] }"><span class="nav-number">{{ p[3] }}</span>{{ p[1] }}</RouterLink>
-      <div class="sidebar-footer"><span class="status-dot"></span> SQLite storage<small>Database · {{ active }}</small><RouterLink to="/">← Back to home</RouterLink></div>
+      <div class="sidebar-footer"><span class="status-dot"></span> SQLite storage<small>Database · {{ active }}</small><RouterLink to="/ideas/pdf-annotator">PDF annotator →</RouterLink></div>
     </aside>
     <main class="booking-main">
       <header class="booking-topbar"><span>Workspace <span class="crumb">/</span> {{ current?.[1] || 'Overview' }}</span><RouterLink to="/private-booking-management">Booking management ↗</RouterLink></header>
