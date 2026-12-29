@@ -233,12 +233,28 @@ async function answerOnPage(mark) {
 }
 function chooseAnswerMode(choice) {
   answerMode.value = choice
+  if (choice !== 'Handwrite') return
   // Handwriting is checked from the list.
-  if (choice === 'Handwrite') panelOpen.value = true
+  panelOpen.value = true
+  import('../utils/handwriting').catch(() => {})
 }
 function resetCheck(mark) {
+  mark.check = null
   mark.revealed = false
   mark.known = false
+}
+async function checkInk(mark) {
+  mark.check = { status: 'Reading your writing…', busy: true }
+  // Changing the ink replaces mark.check, which discards this result.
+  const check = mark.check
+  try {
+    const { readInk } = await import('../utils/handwriting')
+    const { text, correct } = await readInk(mark.ink, mark.capture.text)
+    if (mark.check !== check) return
+    mark.known = correct
+    check.status = correct ? '' : text ? `Read as “${text}”. Not matching yet.` : 'Your writing could not be read. Try larger, separate letters.'
+  } catch { check.status = 'Your writing could not be checked. Try again.' }
+  check.busy = false
 }
 function undoInk(mark) {
   mark.ink.pop()
@@ -250,10 +266,10 @@ function clearInk(mark) {
 }
 function coveredLabel(mark) {
   if (isCorrect(mark)) return '✓ ' + mark.capture.text
-  if (handwriting.value) return mark.revealed ? 'Answer: ' + (mark.capture.text || 'no text found') : mark.ink.length ? 'Written' : 'Covered'
+  if (handwriting.value) return mark.revealed ? 'Answer: ' + (mark.capture.text || 'no text found') : mark.check ? mark.check.status : mark.ink.length ? 'Written' : 'Covered'
   return mark.answer ? 'Not matching yet' : 'Covered'
 }
-// Handwriting is marked by the learner; typing is compared with the text.
+// Handwriting is read when the learner presses Check, and they can overrule a misreading.
 function isCorrect(mark) { return handwriting.value ? !!mark.known : matches(mark.answer || '', mark.capture.text) }
 function size(mark) {
   const { width, height } = box(mark.points)
@@ -367,7 +383,7 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
         <li v-for="(mark, i) in captures" :key="i" :class="{ active: mark === active }" :style="{ borderLeftColor: mark.colour }">
           <button class="selection" :disabled="busy" :aria-current="mark === active" title="Go to this rectangle" @click="showSelection(mark)">
             <small>{{ i + 1 }} · Page {{ mark.page }}</small>
-            <span v-if="covered">{{ coveredLabel(mark) }}</span>
+            <span v-if="covered" role="status">{{ coveredLabel(mark) }}</span>
             <span v-else>{{ mark.capture.text || mark.capture.status || 'No text' }}</span>
           </button>
           <div v-if="covered" class="selection-details">
@@ -376,8 +392,11 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
               <div class="capture-actions">
                 <button :disabled="!mark.ink.length" @click="undoInk(mark)">Undo</button>
                 <button :disabled="!mark.ink.length" @click="clearInk(mark)">Clear</button>
-                <button v-if="!mark.revealed" @click="mark.revealed = true">Check</button>
-                <button v-else :aria-pressed="!!mark.known" @click="mark.known = !mark.known">I got it right</button>
+                <button v-if="!mark.check && !mark.known" :disabled="!mark.ink.length || !mark.capture.text" @click="checkInk(mark)">Check</button>
+                <template v-else-if="!mark.known && !mark.check.busy">
+                  <button v-if="!mark.revealed" @click="mark.revealed = true">Show answer</button>
+                  <button v-else @click="mark.known = true">I got it right</button>
+                </template>
               </div>
             </template>
             <textarea v-else v-model="mark.answer" class="list-answer" :aria-label="'Type selection ' + (i + 1)" placeholder="Type your answer"
