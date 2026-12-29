@@ -17,10 +17,10 @@ function start() {
   })
 }
 
-async function run(image, output) {
+async function run(image, output, options = {}) {
   ready ||= start()
   try {
-    return (await (await ready).recognize(image, {}, output)).data
+    return (await (await ready).recognize(image, options, output)).data
   } catch (error) {
     ready = undefined
     throw error
@@ -29,6 +29,12 @@ async function run(image, output) {
 
 export async function recognise(image) {
   return (await run(image, { text: true })).text.trim()
+}
+
+// Options given here apply to this image only, so page scans keep their own layout mode.
+export async function recogniseHandwriting(image, layout) {
+  const { text, confidence } = await run(image, { text: true }, { tessedit_pageseg_mode: String(layout) })
+  return { text: text.trim(), confidence }
 }
 
 export async function recogniseWords(image) {
