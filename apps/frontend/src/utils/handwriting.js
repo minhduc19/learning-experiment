@@ -1,8 +1,5 @@
 import { matches } from './answers'
-import { recogniseHandwriting } from './ocr'
-
-// The same ink can read differently at different sizes, so try several.
-const attempts = [[7, 64], [8, 100], [7, 32], [8, 48]]
+import { loadEngine } from './ocr'
 
 function draw(strokes, lineHeight, lines) {
   const height = lineHeight * (lines > 1 ? lines * 1.3 : 1)
@@ -27,12 +24,14 @@ function draw(strokes, lineHeight, lines) {
 }
 
 // Returns the text read from the ink and whether any reading matches what is expected.
-export async function readInk(strokes, expected) {
+export async function readInk(strokes, expected, engineId, onProgress) {
+  const engine = await loadEngine(engineId)
+  await engine.prepare(onProgress)
   const lines = expected.trim().split('\n').length, oneWord = !/\s/.test(expected.trim())
   let best = { text: '', confidence: -1 }
-  for (const [layout, height] of attempts) {
+  for (const [layout, height] of engine.inkSizes) {
     const image = draw(strokes, height, lines)
-    const reading = await recogniseHandwriting(image, lines > 1 ? 6 : layout)
+    const reading = await engine.ink(image, lines, layout)
     // Gaps between hand-printed letters are not word breaks.
     const text = oneWord ? reading.text.replace(/\s+/g, '') : reading.text
     if (matches(text, expected)) return { text, correct: true }

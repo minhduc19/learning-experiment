@@ -1,21 +1,10 @@
-import { recogniseWords } from './ocr'
+import { loadEngine } from './ocr'
+import { cjk, splitWords } from './splitWords'
 import { Util } from 'pdfjs-dist'
 import { screenshot } from './pdfRegion'
 
 const measure = document.createElement('canvas').getContext('2d')
-const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u
-const segmenter = globalThis.Intl?.Segmenter && new Intl.Segmenter('zh', { granularity: 'word' })
 const isWord = text => /[\p{L}\p{N}]/u.test(text)
-
-// Split on spaces. Chinese and Japanese have none, so use the browser's word finder.
-function split(text) {
-  return [...text.matchAll(/\S+/g)].flatMap(({ 0: chunk, index }) => {
-    if (!cjk.test(chunk)) return [{ text: chunk, index }]
-    const parts = segmenter ? [...segmenter.segment(chunk)].map(s => ({ text: s.segment, index: s.index }))
-      : [...chunk.matchAll(/./gu)].map(m => ({ text: m[0], index: m.index }))
-    return parts.map(part => ({ text: part.text, index: index + part.index }))
-  })
-}
 
 function union(a, b) {
   const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y)
@@ -91,7 +80,7 @@ export async function embeddedWords(pdfPage) {
       measure.font = `40px "${item.fontName}", ${style.fontFamily || 'sans-serif'}`
       const total = measure.measureText(item.str).width || 1
       const at = index => measure.measureText(item.str.slice(0, index)).width / total * length
-      const parts = split(item.str).map(part => {
+      const parts = splitWords(item.str).map(part => {
         const corners = [[at(part.index), top], [at(part.index + part.text.length), top], [at(part.index), bottom], [at(part.index + part.text.length), bottom]]
           .map(([t, u]) => [e + a / along * t + c / up * u, f + b / along * t + d / up * u])
         const xs = corners.map(p => p[0]), ys = corners.map(p => p[1])
@@ -124,11 +113,12 @@ function touching(a, b, size) {
 }
 
 // Words read from the page image, for scans and pages with unusable text.
-export async function scannedWords(pdfPage, onProgress) {
+export async function scannedWords(pdfPage, engineId, onProgress) {
+  const engine = await loadEngine(engineId)
   const { width, height } = pdfPage.getViewport({ scale: 1 })
   const image = await screenshot(pdfPage, { x: 0, y: 0, width, height })
   const scale = image.width / width
-  return (await recogniseWords(image, onProgress))
+  return (await engine.words(image, onProgress))
     .filter(word => isWord(word.text) && word.confidence >= 30)
     .map(({ text, bbox }) => ({ text, box: { x: bbox.x0 / scale, y: bbox.y0 / scale, width: (bbox.x1 - bbox.x0) / scale, height: (bbox.y1 - bbox.y0) / scale } }))
 }

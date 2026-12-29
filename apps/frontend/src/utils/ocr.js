@@ -1,57 +1,15 @@
-// Text recognition for scanned pages and handwriting. The engine starts on first
-// use and is served from this site, so page images never leave the browser.
-import { createWorker } from 'tesseract.js'
-import workerPath from 'tesseract.js/dist/worker.min.js?url'
-import corePath from 'tesseract.js-core/tesseract-core-simd-lstm.wasm.js?url'
-import languageUrl from '@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz?url'
+// The ways a page or handwriting can be read. To add one, list it here. Its module exports:
+//   words(image, onProgress) → [{ text, confidence (0–100), bbox: { x0, y0, x1, y1 } }]
+//   text(image, onProgress)  → the text in the picture
+//   ink(image, lines, layout) → { text, confidence } for handwriting of so many lines; layout is from inkSizes
+//   inkSizes                 → [layout, line height] pairs to try, best first
+//   prepare(onProgress)      → starts loading what handwriting needs
+// The first engine is used for the first reading; the others are offered after that.
+export const engines = [
+  { id: 'basic', name: 'Basic', detail: 'Tesseract. Quick, best for clear print.', load: () => import('./basicOcr') },
+  { id: 'pp-ocrv6', name: 'PP-OCRv6', detail: 'Better with handwriting and decorative text. Slower; downloads about 30 MB at first.', load: () => import('./ppOcr') },
+]
+export const basic = engines[0].id
+export const engineName = id => engines.find(engine => engine.id === id)?.name
 
-let ready, jobs = 0
-// Job id → function told how far that image has been read, from 0 to 1.
-const listeners = new Map()
-
-function start() {
-  // Tesseract requests <langPath>/eng.traineddata.gz, so vite.config.js keeps that name.
-  const langPath = languageUrl.slice(0, languageUrl.lastIndexOf('/'))
-  // createWorker never settles when setup fails; errorHandler is its only signal.
-  return new Promise((resolve, reject) => {
-    createWorker('eng', 1, { workerPath, corePath, langPath, workerBlobURL: false, cacheMethod: 'none', errorHandler: reject, logger: report })
-      .then(resolve, reject)
-  })
-}
-
-function report({ status, progress, userJobId }) {
-  if (status === 'recognizing text') listeners.get(userJobId)?.(progress)
-}
-
-// Start the engine early so the first reading is quick.
-export function prepare() {
-  ready ||= start()
-  ready.catch(() => { ready = undefined })
-}
-
-async function run(image, output, options = {}, onProgress) {
-  const job = 'image-' + ++jobs
-  if (onProgress) listeners.set(job, onProgress)
-  ready ||= start()
-  try {
-    return (await (await ready).recognize(image, options, output, job)).data
-  } catch (error) {
-    ready = undefined
-    throw error
-  } finally { listeners.delete(job) }
-}
-
-export async function recognise(image) {
-  return (await run(image, { text: true })).text.trim()
-}
-
-// Options given here apply to this image only, so page scans keep their own layout mode.
-export async function recogniseHandwriting(image, layout) {
-  const { text, confidence } = await run(image, { text: true }, { tessedit_pageseg_mode: String(layout) })
-  return { text: text.trim(), confidence }
-}
-
-export async function recogniseWords(image, onProgress) {
-  const { blocks } = await run(image, { blocks: true }, {}, onProgress)
-  return (blocks || []).flatMap(b => b.paragraphs).flatMap(p => p.lines).flatMap(l => l.words)
-}
+export const loadEngine = id => (engines.find(engine => engine.id === id) || engines[0]).load()
