@@ -971,9 +971,9 @@ button:disabled { cursor: default; opacity: .4; }
 .list-pad { max-height: 14rem; border-radius: .35rem; background: white; }
 .captures footer button, .capture-actions button, .ink-actions button { min-height: 2.4rem; padding: .3rem .7rem; color: inherit; background: #34343b; border: 1px solid #4a4a54; border-radius: .4rem; }
 .capture-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
-.ink-actions { display: grid; grid-template-columns: repeat(3, 2.5rem) 1fr; gap: .35rem; }
+.ink-actions { display: grid; grid-template-columns: repeat(3, 2.3rem) minmax(0, 1fr); gap: .3rem; }
 .ink-actions button { display: grid; place-items: center; height: 2.6rem; padding: 0; white-space: nowrap; }
-.ink-actions .primary { font-size: .85rem; background: #3d6fe0; border-color: #3d6fe0; color: white; }
+.ink-actions .primary { padding: 0 .4rem; font-size: .85rem; line-height: 1.15; white-space: normal; background: #3d6fe0; border-color: #3d6fe0; color: white; }
 
 .toast { position: absolute; left: 50%; bottom: 1.25rem; z-index: 1; transform: translateX(-50%); display: flex; align-items: center; gap: .75rem; max-width: calc(100% - 2rem); padding: .7rem 1.1rem; background: #232328; border: 1px solid #44444d; border-radius: .7rem; box-shadow: 0 8px 24px #0008; }
 .toast p { margin: 0; }
