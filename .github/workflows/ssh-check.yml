@@ -4,7 +4,8 @@ on:
   push:
   workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: read
 
 concurrency:
   group: droplet-production
@@ -17,15 +18,17 @@ jobs:
     timeout-minutes: 30
     env:
       DEPLOY_SHA: ${{ github.sha }}
-      DEEPSEEK: ${{ secrets.DEEPSEEK }}
-      ELEVEN: ${{ secrets.ELEVEN }}
       SSH_HOST: 144.126.225.254
       SSH_PORT: ${{ vars.SSH_PORT || '22' }}
       SSH_USER: ${{ secrets.SSH_USER }}
       SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
       SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
     steps:
-      - name: SSH, clone, and deploy
+      - uses: actions/checkout@v4
+      # The droplet has too little memory to build these images itself.
+      - name: Build images
+        run: docker compose -p learning-experiment build
+      - name: Send images and deploy
         shell: bash
         run: |
           set -euo pipefail
@@ -54,27 +57,8 @@ jobs:
               -o ServerAliveCountMax=3 \
               -- "$SSH_USER@$SSH_HOST" "$@"
           }
-          # Send the key through encrypted stdin, never command arguments or logs.
-          printf '%s' "$DEEPSEEK" | ssh_droplet '
-            set -eu
-            umask 077
-            mkdir -p "$HOME/github-actions"
-            secret_file="$HOME/github-actions/learning-experiment.deepseek"
-            secret_tmp=$(mktemp "$secret_file.XXXXXX")
-            cat > "$secret_tmp"
-            chmod 600 "$secret_tmp"
-            mv -f -- "$secret_tmp" "$secret_file"
-          '
-          printf '%s' "$ELEVEN" | ssh_droplet '
-            set -eu
-            umask 077
-            mkdir -p "$HOME/github-actions"
-            secret_file="$HOME/github-actions/learning-experiment.eleven"
-            secret_tmp=$(mktemp "$secret_file.XXXXXX")
-            cat > "$secret_tmp"
-            chmod 600 "$secret_tmp"
-            mv -f -- "$secret_tmp" "$secret_file"
-          '
+          docker save learning-experiment-backend learning-experiment-frontend \
+            | gzip | ssh_droplet 'gunzip | docker load'
           ssh_droplet "bash -s -- $DEPLOY_SHA" <<'REMOTE'
           set -euo pipefail
           deploy_sha="$1"
@@ -104,19 +88,14 @@ jobs:
           git checkout --detach "$deploy_sha"
           deployment_diagnostics() {
             docker compose -p learning-experiment ps || true
-            docker compose -p learning-experiment logs --no-color --tail=100 frontend backend corpus-migrate corpus-worker db || true
+            docker compose -p learning-experiment logs --no-color --tail=100 frontend backend || true
           }
           trap 'status=$?; deployment_diagnostics; exit "$status"' ERR
-          export DEEPSEEK="$(cat "$HOME/github-actions/learning-experiment.deepseek")"
-          export ELEVEN="$(cat "$HOME/github-actions/learning-experiment.eleven")"
-          # Build one image at a time: parallel builds overload the droplet. The
-          # corpus services share the backend Dockerfile and reuse its cached layers.
-          for service in backend corpus-migrate corpus-worker frontend; do
-            docker compose -p learning-experiment build "$service" </dev/null
-          done
-          docker compose -p learning-experiment up --no-build -d --wait --wait-timeout 180
+          # Removes containers for deleted services; their named volumes are kept.
+          docker compose -p learning-experiment up --no-build --remove-orphans -d --wait --wait-timeout 180
           curl --fail --silent --show-error --retry 5 --retry-connrefused --retry-delay 2 \
-            http://127.0.0.1:8080/api/health/db
+            http://127.0.0.1:8080/api/health
           docker compose -p learning-experiment ps
+          docker image prune -f --filter label=com.docker.compose.project=learning-experiment
           echo "Deployed commit $deploy_sha to http://144.126.225.254:8080"
           REMOTE

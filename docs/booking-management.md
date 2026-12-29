@@ -1,12 +1,12 @@
 # Booking management
 
-Ported from `minhduc19/booking-management` (see `app/booking/SOURCE.md`). The existing learning application and its PostgreSQL configuration are preserved. Booking data lives in its own SQLite file.
+Ported from `minhduc19/booking-management` (see `app/booking/SOURCE.md`). Booking data lives in one SQLite file.
 
 Open `/private-booking-management` for the Vue directory. All six original screens are available at their original `/index-*` routes: checkout, bookings, cleaner, listing-metadata, upload and documents. All six screens use native Vue templates, reactive state and fetch requests, with no iframes or jQuery dependencies. The original HTML endpoints remain available for API compatibility. `/booking-database` adds a database download/restore UI. The directory name does not enforce authentication; booking endpoints retain the reference application's access behavior.
 
 ## Storage
 
-The default file is `apps/backend/data/booking/app.db`, resolved relative to the installed backend, independent of the server working directory. Set `BOOKING_SQLITE_PATH` to an absolute path to use an existing booking database. This variable is deliberately separate from the existing application's database settings. Existing booking files are validated on startup, never seeded, reset or silently migrated. Older incompatible schemas fail validation; migrate a copy before using it.
+The default file is `apps/backend/data/booking/app.db`, resolved relative to the installed backend, independent of the server working directory. Set `BOOKING_SQLITE_PATH` to an absolute path to use an existing booking database. Existing booking files are validated on startup, never seeded, reset or silently migrated. Older incompatible schemas fail validation; migrate a copy before using it.
 
 Docker Compose stores `/app/data/booking/app.db` in the named `booking_data` volume. Ordinary server/container restarts and rebuilds preserve it. Keep that volume when recreating the stack; `docker compose down -v` removes named volumes and their data. Existing SQLite files outside the workspace were not available for inspection and are not automatically imported.
 

@@ -137,7 +137,7 @@ onBeforeUnmount(() => { disposed = true; documentTask?.destroy() })
 
 <template>
   <main class="page annotator">
-    <RouterLink to="/ideas">← Ideas</RouterLink>
+    <RouterLink to="/private-booking-management">← Booking management</RouterLink>
     <h1>PDF annotator</h1>
     <p>Open a PDF, mark the page, and download your annotated copy. Your file stays in this browser tab.</p>
     <input ref="input" hidden type="file" accept=".pdf,application/pdf" @change="openFile">
