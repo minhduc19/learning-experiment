@@ -1,5 +1,5 @@
-// Text recognition for scanned pages. Loaded on first use and served from this
-// site, so page images never leave the browser.
+// Text recognition for scanned pages and handwriting. The engine starts on first
+// use and is served from this site, so page images never leave the browser.
 import { createWorker } from 'tesseract.js'
 import workerPath from 'tesseract.js/dist/worker.min.js?url'
 import corePath from 'tesseract.js-core/tesseract-core-simd-lstm.wasm.js?url'
@@ -21,6 +21,12 @@ function start() {
 
 function report({ status, progress, userJobId }) {
   if (status === 'recognizing text') listeners.get(userJobId)?.(progress)
+}
+
+// Start the engine early so the first reading is quick.
+export function prepare() {
+  ready ||= start()
+  ready.catch(() => { ready = undefined })
 }
 
 async function run(image, output, options = {}, onProgress) {

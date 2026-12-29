@@ -1,3 +1,4 @@
+import { recogniseWords } from './ocr'
 import { Util } from 'pdfjs-dist'
 import { screenshot } from './pdfRegion'
 
@@ -125,7 +126,7 @@ function touching(a, b, size) {
 // Words read from the page image, for scans and pages with unusable text.
 export async function scannedWords(pdfPage, onProgress) {
   const { width, height } = pdfPage.getViewport({ scale: 1 })
-  const [image, { recogniseWords }] = await Promise.all([screenshot(pdfPage, { x: 0, y: 0, width, height }), import('./ocr')])
+  const image = await screenshot(pdfPage, { x: 0, y: 0, width, height })
   const scale = image.width / width
   return (await recogniseWords(image, onProgress))
     .filter(word => isWord(word.text) && word.confidence >= 30)

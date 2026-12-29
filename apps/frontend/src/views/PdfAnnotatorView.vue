@@ -3,11 +3,18 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch 
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { PDFDocument, rgb } from 'pdf-lib'
+import { onBeforeRouteLeave } from 'vue-router'
 import InkPad from '../components/InkPad.vue'
+import PdfLibrary from '../components/PdfLibrary.vue'
+import PdfPage from '../components/PdfPage.vue'
 import ToolIcon from '../components/ToolIcon.vue'
 import { matches } from '../utils/answers'
+import { readInk } from '../utils/handwriting'
+import { removeSaved, saveAll, savedDocuments, savedFile } from '../utils/library'
+import { prepare, recognise } from '../utils/ocr'
 import { embeddedText, screenshot } from '../utils/pdfRegion'
-import { isPalm, startWriting, stopWriting, writing } from '../utils/pen'
+import { embeddedWords, scannedWords } from '../utils/pdfWords'
+import { isPalm, penSeen, startWriting, stopWriting, writing } from '../utils/pen'
 
 // Version 2 (words) finds every word itself; version 1 has you draw rectangles.
 const props = defineProps({ words: Boolean })
@@ -15,145 +22,234 @@ const icons = { 'Select words': 'select', Highlight: 'highlight', Pen: 'pen', Re
 const tools = props.words ? ['Select words', 'Highlight', 'Pen'] : ['Highlight', 'Pen', 'Rectangle']
 const boxTool = props.words ? 'Select words' : 'Rectangle'
 GlobalWorkerOptions.workerSrc = workerUrl
-const input = ref(null), canvas = ref(null), viewport = shallowRef(null)
+const input = ref(null), pdf = shallowRef(null)
+// Unscaled size of every page.
+const sizes = shallowRef([])
 const name = ref(''), page = ref(1), count = ref(0), mode = ref(tools[0])
 const colours = [['Red', '#d92d20'], ['Orange', '#e8730c'], ['Green', '#12803c'], ['Blue', '#1f5fd1'], ['Black', '#111111']]
 const colour = ref(colours[0][1])
 const marks = ref([]), redoStack = ref([]), stroke = ref(null)
-const busy = ref(false), quiet = ref(false), error = ref('')
-let bytes, documentTask, disposed = false, pointer = null
+const busy = ref(false), error = ref(''), notice = ref('')
+let documentTask, disposed = false, pointer = null
 const captures = computed(() => marks.value.filter(m => m.capture))
-const panelOpen = ref(false), active = ref(null), sheet = ref(null)
+const panelOpen = ref(false), active = ref(null)
 const covered = ref(false), answerMode = ref('Type'), panel = ref(null)
 const handwriting = computed(() => answerMode.value === 'Handwrite')
 const correct = computed(() => captures.value.filter(isCorrect).length)
 // Larger covers go first so a rectangle inside another stays clickable.
-const covers = computed(() => captures.value.filter(m => m.page === page.value)
-  .sort((a, b) => props.words ? a.order - b.order : area(b) - area(a)))
+const coversOn = number => captures.value.filter(m => m.page === number)
+  .sort((a, b) => props.words ? a.order - b.order : area(b) - area(a))
 // Page number → { items, status, scanned }.
 const found = ref({})
 const pageWords = computed(() => found.value[page.value])
-const imageUrls = []
-const visible = computed(() => [...marks.value, stroke.value].filter(m => m?.page === page.value))
+const reading = computed(() => Object.entries(found.value).find(([, entry]) => entry.busy && entry.scanned))
+// Hides the word boxes and selections, to read the page as normal.
+const showWords = ref(true)
+const marksOn = number => [...marks.value, stroke.value].filter(m => m?.page === number && (showWords.value || !props.words || !m.capture))
+const selectedWords = computed(() => new Map(captures.value.map(m => [m.page + ':' + m.order, m])))
 
-async function render(doc, number) {
-  const pdfPage = await doc.getPage(number)
-  const view = pdfPage.getViewport({ scale: 1 })
-  const scaled = pdfPage.getViewport({ scale: Math.min(3, 2600 / Math.max(view.width, view.height)) })
-  const buffer = document.createElement('canvas')
-  buffer.width = Math.ceil(scaled.width)
-  buffer.height = Math.ceil(scaled.height)
-  await pdfPage.render({ canvas: buffer, viewport: scaled }).promise
-  if (disposed) return
-  canvas.value.width = buffer.width
-  canvas.value.height = buffer.height
-  canvas.value.getContext('2d').drawImage(buffer, 0, 0)
-  viewport.value = view
-  page.value = number
+// The open PDFs. Contents and annotations of those not on screen wait in `shelf`.
+const documents = ref([]), current = ref(null)
+const shelf = new Map()
+
+function stash() {
+  if (!current.value) return
+  Object.assign(shelf.get(current.value.id), { marks: marks.value, found: found.value })
+  current.value.page = page.value
 }
-
-async function openFile(event) {
-  const file = event.target.files[0]
+async function addFiles(event) {
+  const files = [...event.target.files]
   event.target.value = ''
-  if (!file || busy.value) return
-  if (marks.value.length && !confirm('Replace this PDF and discard the current marks?')) return
+  // The saved library may still be loading.
+  await restoring
+  if (!files.length || busy.value) return
+  for (const file of files) {
+    // crypto.randomUUID is unavailable on plain HTTP.
+    const id = Date.now().toString(36) + Math.random().toString(36).slice(2)
+    shelf.set(id, { bytes: new Uint8Array(await file.arrayBuffer()), marks: [], found: {} })
+    documents.value.push({ id, name: file.name, added: Date.now(), page: 1, dirty: true, stored: false })
+    const item = documents.value.at(-1)
+    if (!await openDocument(item)) forget(item)
+  }
+}
+function forget(item) {
+  documents.value = documents.value.filter(other => other.id !== item.id)
+  shelf.delete(item.id)
+}
+async function openDocument(item) {
+  if (busy.value) return false
+  if (current.value?.id === item.id) return true
   busy.value = true
   error.value = ''
   let next
   try {
-    const data = new Uint8Array(await file.arrayBuffer())
-    next = getDocument({ data: data.slice(), isEvalSupported: false, useSystemFonts: true })
+    const entry = shelf.get(item.id)
+    entry.bytes ||= await savedFile(item.id)
+    next = getDocument({ data: entry.bytes.slice(), isEvalSupported: false, useSystemFonts: true })
     next.onPassword = () => { error.value = 'Open an unprotected copy of this PDF.'; next.destroy() }
     const doc = await next.promise
-    await render(doc, 1)
-    if (disposed) { await next.destroy(); return }
-    documentTask?.destroy()
+    const views = await Promise.all(Array.from({ length: doc.numPages }, async (_, i) => {
+      const { width, height } = (await doc.getPage(i + 1)).getViewport({ scale: 1 })
+      return { width, height }
+    }))
+    if (disposed) { await next.destroy(); return false }
+    stash()
+    const before = current.value, old = documentTask
     documentTask = next
-    bytes = data
-    count.value = doc.numPages
-    name.value = file.name
-    marks.value = []
+    current.value = item
+    marks.value = entry.marks
+    found.value = entry.found
+    redoStack.value = []
     active.value = null
     covered.value = false
-    panelOpen.value = props.words
-    found.value = {}
-    releaseImages()
-    redoStack.value = []
+    panelOpen.value ||= props.words
+    name.value = item.name
+    count.value = doc.numPages
+    sizes.value = views
+    pdf.value = doc
+    // Saved files can be read again, so only the one on screen stays in memory.
+    if (before?.stored && shelf.has(before.id)) shelf.get(before.id).bytes = null
+    await nextTick()
+    old?.destroy()
+    goTo(Math.min(item.page, doc.numPages))
+    return true
   } catch {
     next?.destroy()
-    error.value ||= 'This PDF could not be opened.'
+    error.value ||= `“${item.name}” could not be opened.`
+    return false
   } finally { busy.value = false }
-  if (documentTask === next) findWords(1)
+}
+async function removeDocument(item) {
+  if (busy.value || !confirm(`Remove “${item.name}” and its annotations?`)) return
+  try { if (item.stored) await removeSaved(item.id) }
+  catch { error.value = 'This PDF could not be removed.'; return }
+  const wasOpen = current.value?.id === item.id
+  forget(item)
+  if (!wasOpen) return
+  documentTask?.destroy()
+  documentTask = undefined
+  current.value = pdf.value = null
+  marks.value = []
+  found.value = {}
+  sizes.value = []
+  count.value = 0
+  covered.value = false
+  name.value = ''
+  if (documents.value.length) await openDocument(documents.value[0])
 }
 
-async function navigate(number, silent = false) {
-  if (busy.value) return
-  quiet.value = silent
+// Saving. The signature changes with every edit but not with every point of a stroke.
+const unsaved = computed(() => documents.value.some(item => item.dirty))
+const signature = computed(() => marks.value.map(m => [m.page, m.order, m.points.length, m.colour, m.answer, m.ink?.length, m.known, m.capture?.text].join()).join('|'))
+watch([() => current.value?.id, signature], ([id], [before]) => { if (id && id === before) current.value.dirty = true })
+const plain = value => JSON.parse(JSON.stringify(value))
+async function save() {
+  stash()
   busy.value = true
   error.value = ''
-  try { await render(await documentTask.promise, number) }
-  catch { error.value = 'This page could not be displayed.' }
-  finally { busy.value = false; quiet.value = false }
-  if (!silent) stage.value.scrollTop = 0
-  findWords(page.value)
+  const items = documents.value.filter(item => item.dirty || item.id === current.value?.id)
+  try {
+    const entries = items.map(item => {
+      const { bytes, marks, found } = shelf.get(item.id)
+      return {
+        bytes: item.stored ? null : bytes,
+        details: {
+          id: item.id, name: item.name, added: item.added, page: item.page, openedAt: item.id === current.value?.id ? Date.now() : 0,
+          tool: props.words ? 'words' : 'rectangles',
+          marks: plain(marks).map(mark => ({ ...mark, check: null })),
+          found: Object.fromEntries(Object.entries(plain(found)).filter(([, entry]) => !entry.busy)),
+        },
+      }
+    })
+    // Edits made while saving mark the PDF as unsaved again.
+    for (const item of items) item.dirty = false
+    await saveAll(entries)
+    for (const item of items) item.stored = true
+    notice.value = 'Saved in this browser'
+    setTimeout(() => { notice.value = '' }, 2500)
+  } catch (problem) {
+    for (const item of items) item.dirty = true
+    error.value = problem?.name === 'QuotaExceededError' ? 'Not saved: this browser has no room left for these PDFs.' : 'Not saved: this browser did not allow it. Private windows often block saving.'
+  } finally { busy.value = false }
 }
+let restoring
+async function restore() {
+  busy.value = true
+  let saved = []
+  try { saved = await savedDocuments(props.words ? 'words' : 'rectangles') }
+  catch { /* Saving is unavailable; the tool still works. */ }
+  busy.value = false
+  if (disposed || !saved.length) return
+  for (const { marks, found, id, name, added, page } of saved) {
+    shelf.set(id, { bytes: null, marks, found })
+    documents.value.push({ id, name, added, page, dirty: false, stored: true })
+  }
+  const latest = saved.reduce((a, b) => b.openedAt > a.openedAt ? b : a)
+  await openDocument(documents.value.find(item => item.id === latest.id))
+}
+const leaving = 'You have unsaved PDFs or annotations. Leave without saving?'
+onBeforeRouteLeave(() => !unsaved.value || confirm(leaving))
+function warnUnsaved(event) { if (unsaved.value) event.preventDefault() }
 
+// Words stored in the PDF are found by themselves. Reading a page image is slow, so it waits for the button.
 async function findWords(number, scan = false) {
   if (!props.words || (found.value[number] && !scan)) return
-  const task = documentTask
-  found.value[number] = { items: [], status: scan ? 'Reading the page image…' : 'Finding words…', scanned: scan, busy: true, progress: null }
-  const result = found.value[number]
+  const task = documentTask, item = current.value, entries = found.value
+  entries[number] = { items: [], status: 'Finding words…', scanned: scan, busy: true, progress: null }
+  const result = entries[number]
   try {
-    const { embeddedWords, scannedWords } = await import('../utils/pdfWords')
     const pdfPage = await (await task.promise).getPage(number)
-    let items = scan ? [] : await embeddedWords(pdfPage)
-    if (!items.length) {
-      result.scanned = true
-      result.status = 'Reading the page image…'
-      items = await scannedWords(pdfPage, progress => { result.progress = progress })
-    }
+    const items = scan ? await scannedWords(pdfPage, progress => { result.progress = progress }) : await embeddedWords(pdfPage)
     result.items = items
-    result.status = !items.length ? 'No words found on this page.'
-      : `${items.length} words found.` + (result.scanned ? ' Read from the image, so check for mistakes.' : '')
-  } catch { result.status = 'The words on this page could not be read.' }
+    if (scan) item.dirty = true
+    result.status = items.length ? `${items.length} words found.` + (scan ? ' Read from the image, so check for mistakes.' : '')
+      : scan ? 'No words found on this page.' : 'This page has no text of its own. Press OCR to read it.'
+  } catch {
+    // Closing the PDF ends its work; look again when it is next opened.
+    if (task !== documentTask) { delete entries[number]; return }
+    result.status = 'The words on this page could not be read. Press OCR to try again.'
+  }
   result.busy = false
 }
-function rescan() {
+function readPage() {
   const number = page.value
   if (marks.value.some(m => m.capture && m.page === number) && !confirm('Read this page again and clear its selected words?')) return
   marks.value = marks.value.filter(m => !m.capture || m.page !== number)
   redoStack.value = []
+  showWords.value = true
   findWords(number, true)
 }
-function wordMark(order) {
-  return marks.value.find(m => m.capture && m.page === page.value && m.order === order)
+function chooseTool(tool) {
+  mode.value = tool
+  if (tool === boxTool) showWords.value = true
 }
-function toggleWord({ text, box: { x, y, width, height } }, order) {
-  const mark = wordMark(order)
+function toggleWord(number, { text, box: { x, y, width, height } }, order) {
+  const mark = selectedWords.value.get(number + ':' + order)
   redoStack.value = []
   if (mark) {
     marks.value = marks.value.filter(m => m !== mark)
     return
   }
-  marks.value.push({ page: page.value, mode: 'Rectangle', order, points: [[x - 1, y - .5], [x + width + 1, y + height + .5]], colour: colour.value, answer: '', ink: [], capture: { image: '', text, status: '', copied: false } })
+  marks.value.push({ page: number, mode: 'Rectangle', order, points: [[x - 1, y - .5], [x + width + 1, y + height + .5]], colour: colour.value, answer: '', ink: [], capture: { image: '', text, status: '', copied: false } })
   active.value = marks.value.at(-1)
 }
 
 function point(event) {
   const rect = event.currentTarget.getBoundingClientRect()
-  const { width, height } = viewport.value
+  const { width, height } = sizes.value[stroke.value.page - 1]
   return [
     Math.max(0, Math.min(width, (event.clientX - rect.left) * width / rect.width)),
     Math.max(0, Math.min(height, (event.clientY - rect.top) * height / rect.height)),
   ]
 }
-function begin(event) {
+function begin(event, number) {
   if (isPalm(event) || busy.value || covered.value || mode.value === 'Select words' || pointer !== null || event.button !== 0) return
   startWriting()
   event.currentTarget.setPointerCapture(event.pointerId)
   pointer = event.pointerId
+  stroke.value = { page: number, mode: mode.value, points: [], colour: colour.value }
   const start = point(event)
-  stroke.value = { page: page.value, mode: mode.value, points: [start, start], colour: colour.value }
+  stroke.value.points = [start, start]
 }
 function move(event) {
   if (pointer !== event.pointerId) return
@@ -196,14 +292,11 @@ async function capture(mark) {
   try {
     const pdfPage = await (await task.promise).getPage(mark.page)
     const [picture, text] = await Promise.all([screenshot(pdfPage, area), embeddedText(pdfPage, area)])
-    const blob = await new Promise(resolve => picture.toBlob(resolve))
     if (disposed || task !== documentTask) return
-    result.image = URL.createObjectURL(blob)
-    imageUrls.push(result.image)
+    result.image = picture.toDataURL()
     result.text = text
     if (!text) {
       result.status = 'No text in the PDF here. Reading the image…'
-      const { recognise } = await import('../utils/ocr')
       result.text = await recognise(picture)
     }
     result.status = text ? '' : result.text ? 'Read from the image. Check it for mistakes.' : 'No text found in this area.'
@@ -211,21 +304,26 @@ async function capture(mark) {
 }
 async function showSelection(mark) {
   active.value = mark
-  if (mark.page !== page.value) await navigate(mark.page)
-  if (mark.page !== page.value) return
+  showMark(mark)
   await nextTick()
-  const target = sheet.value.querySelector(covered.value ? '.active-cover' : '.active-rectangle')
-  reveal(stage.value, target)
-  if (covered.value) target?.querySelector('textarea')?.focus({ preventScroll: true })
+  if (covered.value) stage.value.querySelector('.active-cover textarea')?.focus({ preventScroll: true })
 }
 // Answering in the list brings the matching box on the page into view, and the reverse.
-async function answerInList(mark) {
+function answerInList(mark) {
   active.value = mark
-  // Handwriting moves nothing here; the page is turned once the pen rests.
-  if (handwriting.value) return
-  if (mark.page !== page.value) await navigate(mark.page, true)
-  await nextTick()
-  if (active.value === mark) reveal(stage.value, sheet.value.querySelector('.active-cover'))
+  // Handwriting moves nothing here; the PDF follows once the pen rests.
+  if (!handwriting.value) showMark(mark)
+}
+// Scroll the PDF to a mark. Its page may not be drawn yet, so work from the layout.
+function showMark(mark) {
+  const pane = stage.value, { tops, scale, width } = layout.value, area = box(mark.points)
+  const top = tops[mark.page - 1] + area.y * scale, height = area.height * scale
+  const left = (width - sizes.value[mark.page - 1].width * scale) / 2 + area.x * scale, across = area.width * scale
+  const options = { behavior: mark.page >= near.value[0] && mark.page <= near.value[1] ? 'smooth' : 'instant' }
+  if (top < pane.scrollTop || top + height > pane.scrollTop + pane.clientHeight) options.top = top - Math.max(8, (pane.clientHeight - height) / 2)
+  if (left < pane.scrollLeft || left + across > pane.scrollLeft + pane.clientWidth) options.left = left - Math.max(8, (pane.clientWidth - across) / 2)
+  pane.scrollTo(options)
+  if (options.behavior === 'instant') look()
 }
 async function answerOnPage(mark) {
   active.value = mark
@@ -234,7 +332,7 @@ async function answerOnPage(mark) {
   reveal(panel.value, panel.value?.querySelector('li.active'))
 }
 watch(writing, now => {
-  if (!now && covered.value && handwriting.value && active.value && active.value.page !== page.value) navigate(active.value.page, true)
+  if (!now && covered.value && handwriting.value && active.value && active.value.page !== page.value) showMark(active.value)
 })
 // Scroll one pane only; scrollIntoView could move the whole site.
 function reveal(pane, target) {
@@ -250,7 +348,7 @@ function chooseAnswerMode(choice) {
   if (choice !== 'Handwrite') return
   // Handwriting is checked from the list.
   panelOpen.value = true
-  import('../utils/handwriting').catch(() => {})
+  prepare()
 }
 function resetCheck(mark) {
   mark.check = null
@@ -262,7 +360,6 @@ async function checkInk(mark) {
   // Changing the ink replaces mark.check, which discards this result.
   const check = mark.check
   try {
-    const { readInk } = await import('../utils/handwriting')
     const { text, correct } = await readInk(mark.ink, mark.capture.text)
     if (mark.check !== check) return
     mark.known = correct
@@ -295,7 +392,7 @@ function area(mark) {
   return width * height
 }
 function coverStyle(mark) {
-  const { x, y, width, height } = box(mark.points), sheetSize = viewport.value
+  const { x, y, width, height } = box(mark.points), sheetSize = sizes.value[mark.page - 1]
   // Size the writing to roughly match the text being covered.
   const lines = Math.max(1, mark.capture.text.split('\n').length)
   return {
@@ -306,7 +403,6 @@ function coverStyle(mark) {
   }
 }
 function clearAnswers() { captures.value.forEach(mark => { mark.answer = ''; clearInk(mark) }) }
-function releaseImages() { imageUrls.splice(0).forEach(url => URL.revokeObjectURL(url)) }
 function copyText(event, result) {
   // The Clipboard API is unavailable on plain HTTP, so copy the selected field.
   event.currentTarget.closest('li').querySelector('textarea').select()
@@ -317,7 +413,7 @@ async function download() {
   busy.value = true
   error.value = ''
   try {
-    const output = await PDFDocument.load(bytes)
+    const output = await PDFDocument.load(shelf.get(current.value.id).bytes)
     const source = await documentTask.promise
     const views = new Map()
     for (const mark of marks.value) {
@@ -347,7 +443,6 @@ async function download() {
 }
 onBeforeUnmount(() => {
   disposed = true
-  releaseImages()
   documentTask?.destroy()
   leaveApp()
 })
@@ -355,31 +450,87 @@ onBeforeUnmount(() => {
 // The view fills the window and only its panes scroll.
 const root = ref(null), stage = ref(null), stageWidth = ref(0)
 const zoom = ref('auto'), zooms = [50, 75, 100, 125, 150, 200, 300]
-const fullPage = computed(() => viewport.value ? viewport.value.width * 96 / 72 : 1)
-const sheetWidth = computed(() => {
-  const space = Math.max(200, stageWidth.value)
-  return zoom.value === 'fit' ? space : zoom.value === 'auto' ? Math.min(864, space) : fullPage.value * zoom.value / 100
+const margin = 16
+const layout = computed(() => {
+  const widest = Math.max(1, ...sizes.value.map(size => size.width)), space = Math.max(200, stageWidth.value - margin * 2)
+  const wide = zoom.value === 'fit' ? space : zoom.value === 'auto' ? Math.min(864, space) : widest * 96 / 72 * zoom.value / 100
+  const scale = wide / widest, tops = []
+  let height = 8
+  for (const size of sizes.value) {
+    tops.push(height)
+    height += size.height * scale + margin
+  }
+  return { scale, tops, height: height + margin, width: Math.max(stageWidth.value, wide + margin * 2) }
 })
-const percent = computed(() => Math.round(sheetWidth.value / fullPage.value * 100))
-async function setZoom(value) {
+const percent = computed(() => Math.round(layout.value.scale * 75))
+// First and last page worth drawing: those on screen and just beyond it.
+const near = ref([1, 0])
+const nearPages = computed(() => Array.from({ length: near.value[1] - near.value[0] + 1 }, (_, i) => near.value[0] + i).filter(n => sizes.value[n - 1]))
+let centre
+function look() {
+  const pane = stage.value, { tops, scale } = layout.value
+  if (!pane || !tops.length) return
+  const from = pane.scrollTop, to = from + pane.clientHeight, middle = (from + to) / 2
+  const shown = i => Math.min(to, tops[i] + sizes.value[i].height * scale) - Math.max(from, tops[i])
+  let first = 0, last = 0, best = Math.min(page.value, tops.length) - 1, at = 0
+  tops.forEach((top, i) => {
+    if (top + sizes.value[i].height * scale < from - 600) first = Math.min(i + 1, tops.length - 1)
+    if (top <= to + 600) last = i
+    if (top <= middle) at = i
+    if (shown(i) > shown(best) + 1) best = i
+  })
+  if (near.value[0] !== first + 1 || near.value[1] !== last + 1) near.value = [first + 1, last + 1]
+  page.value = best + 1
+  centre = { page: at, y: (middle - tops[at]) / scale, x: (pane.scrollLeft + pane.clientWidth / 2) / pane.scrollWidth }
+}
+function goTo(number, y = 0) {
+  page.value = number
+  stage.value.scrollTo({ top: Math.max(0, layout.value.tops[number - 1] + y * layout.value.scale - 8), behavior: 'instant' })
+  look()
+}
+async function goToDestination(dest) {
+  closeOverlay()
+  try {
+    const doc = pdf.value, target = typeof dest === 'string' ? await doc.getDestination(dest) : dest
+    const index = typeof target[0] === 'number' ? target[0] : await doc.getPageIndex(target[0])
+    const top = target[1]?.name === 'XYZ' ? target[3] : target[1]?.name === 'FitH' ? target[2] : null
+    const view = (await doc.getPage(index + 1)).getViewport({ scale: 1 })
+    if (doc !== pdf.value) return
+    goTo(index + 1, typeof top === 'number' ? Math.max(0, Math.min(view.height, view.convertToViewportPoint(0, top)[1])) : 0)
+  } catch { error.value = 'This entry does not lead to a page.' }
+}
+watch(nearPages, pages => pages.forEach(number => findWords(number)))
+// Keep the same spot in the middle when zooming or when a side bar opens.
+watch(() => layout.value.scale, scale => {
   const pane = stage.value
-  const x = (pane.scrollLeft + pane.clientWidth / 2) / pane.scrollWidth, y = (pane.scrollTop + pane.clientHeight / 2) / pane.scrollHeight
-  zoom.value = value
-  await nextTick()
-  pane.scrollLeft = x * pane.scrollWidth - pane.clientWidth / 2
-  pane.scrollTop = y * pane.scrollHeight - pane.clientHeight / 2
+  if (!centre || layout.value.tops[centre.page] === undefined) return
+  pane.scrollTop = layout.value.tops[centre.page] + centre.y * scale - pane.clientHeight / 2
+  pane.scrollLeft = centre.x * pane.scrollWidth - pane.clientWidth / 2
+  look()
+}, { flush: 'post' })
+function pageStyle(number) {
+  const { tops, scale, width } = layout.value, size = sizes.value[number - 1]
+  return { top: tops[number - 1] + 'px', left: (width - size.width * scale) / 2 + 'px', width: size.width * scale + 'px', height: size.height * scale + 'px' }
 }
 function stepZoom(up) {
-  setZoom((up ? zooms.find(z => z > percent.value) : zooms.findLast(z => z < percent.value)) ?? percent.value)
+  zoom.value = (up ? zooms.find(z => z > percent.value) : zooms.findLast(z => z < percent.value)) ?? percent.value
 }
 function goToPage(event) {
   const number = Math.round(Number(event.target.value))
-  if (number >= 1 && number <= count.value && number !== page.value) navigate(number)
+  if (number >= 1 && number <= count.value && number !== page.value) goTo(number)
   else event.target.value = page.value
 }
+const libraryOpen = ref(false)
+// On narrower screens the library lies over the page, so it closes after a choice.
+function closeOverlay() { if (matchMedia('(max-width: 75rem)').matches) libraryOpen.value = false }
+async function chooseDocument(item) { if (await openDocument(item)) closeOverlay() }
 const still = ref(false)
 const drawing = computed(() => !covered.value && mode.value !== 'Select words')
-function holdStill(event) { if (drawing.value) event.preventDefault() }
+// With an Apple Pencil in use, fingers can still scroll the page while a drawing tool is on.
+const fingersScroll = computed(() => apple && penSeen.value)
+function holdStill(event) {
+  if (drawing.value && (!fingersScroll.value || writing.value || [...event.touches].some(touch => touch.touchType === 'stylus'))) event.preventDefault()
+}
 
 const menu = ref(null)
 function openMenu(name, event) {
@@ -407,16 +558,19 @@ onMounted(() => {
   html.classList.add('annotator-open')
   // Stops Safari zooming the site when a small field is focused; pinching is unaffected.
   if (apple) viewportTag.content = viewportContent + ', maximum-scale=1'
-  resizeObserver = new ResizeObserver(([entry]) => { stageWidth.value = Math.floor(entry.contentRect.width) })
+  resizeObserver = new ResizeObserver(([entry]) => { stageWidth.value = Math.floor(entry.contentRect.width); nextTick(look) })
   resizeObserver.observe(stage.value)
   document.addEventListener('fullscreenchange', readFullscreen)
   document.addEventListener('webkitfullscreenchange', readFullscreen)
   readFullscreen()
+  addEventListener('beforeunload', warnUnsaved)
+  restoring = restore()
 })
 function leaveApp() {
   html.classList.remove('annotator-open')
   viewportTag.content = viewportContent
   resizeObserver?.disconnect()
+  removeEventListener('beforeunload', warnUnsaved)
   document.removeEventListener('fullscreenchange', readFullscreen)
   document.removeEventListener('webkitfullscreenchange', readFullscreen)
   if (fullscreen.value) toggleFullscreen()
@@ -427,30 +581,35 @@ function leaveApp() {
   <main ref="root" class="annotator" :class="{ still: still || writing, 'apple-fullscreen': apple && fullscreen }"
     @gesturestart.prevent @focusout="settle" @keydown.esc="menu = null">
     <h1 class="hidden">PDF annotator<template v-if="words"> 2</template></h1>
-    <input ref="input" hidden type="file" accept=".pdf,application/pdf" @change="openFile">
+    <input ref="input" hidden type="file" accept=".pdf,application/pdf" multiple @change="addFiles">
 
     <div class="toolbar" role="toolbar" aria-label="PDF tools">
-      <button title="Open PDF" aria-label="Open PDF" :disabled="busy" @click="input.click()"><ToolIcon name="open"/></button>
-      <fieldset :disabled="!count || (busy && !quiet)">
+      <button :title="libraryOpen ? 'Hide PDFs and contents' : 'PDFs and contents'" aria-label="PDFs and contents" :aria-expanded="libraryOpen" aria-controls="library" @click="libraryOpen = !libraryOpen"><ToolIcon name="library"/></button>
+      <fieldset :disabled="!count || busy">
         <button :title="panelOpen ? 'Hide list' : 'Show list'" :aria-label="(panelOpen ? 'Hide' : 'Show') + ' list (' + captures.length + ')'" :aria-expanded="panelOpen" aria-controls="selections" @click="panelOpen = !panelOpen"><ToolIcon name="list"/></button>
-        <button title="Download annotated PDF" aria-label="Download annotated PDF" :disabled="!marks.length" @click="download"><ToolIcon name="download"/></button>
+        <button :title="unsaved ? 'Save all PDFs and annotations' : 'Everything is saved'" aria-label="Save all" @click="save"><ToolIcon name="save"/><em v-if="unsaved" title="Not saved yet"></em></button>
         <i></i>
-        <button title="Previous page" aria-label="Previous" :disabled="page === 1" @click="navigate(page-1)"><ToolIcon name="previous"/></button>
+        <button class="wide" title="Previous page" aria-label="Previous" :disabled="page === 1" @click="goTo(page-1)"><ToolIcon name="previous"/></button>
         <input class="page-number" type="text" inputmode="numeric" aria-label="Page" :value="page" @change="goToPage" @keydown.enter="$event.target.blur()">
         <span class="page-count">/ {{ count || '–' }}</span>
-        <button title="Next page" aria-label="Next" :disabled="page === count" @click="navigate(page+1)"><ToolIcon name="next"/></button>
+        <button class="wide" title="Next page" aria-label="Next" :disabled="page === count" @click="goTo(page+1)"><ToolIcon name="next"/></button>
         <i></i>
         <button class="wide" title="Zoom out" aria-label="Zoom out" :disabled="percent <= zooms[0]" @click="stepZoom(false)"><ToolIcon name="minus"/></button>
-        <select aria-label="Zoom" :value="percent" @change="setZoom(Number($event.target.value))">
+        <select aria-label="Zoom" :value="percent" @change="zoom = Number($event.target.value)">
           <option v-if="!zooms.includes(percent)" :value="percent">{{ percent }}%</option>
           <option v-for="z in zooms" :key="z" :value="z">{{ z }}%</option>
         </select>
         <button class="wide" title="Zoom in" aria-label="Zoom in" :disabled="percent >= zooms.at(-1)" @click="stepZoom(true)"><ToolIcon name="plus"/></button>
-        <button title="Fit width" aria-label="Fit width" :aria-pressed="zoom === 'fit'" @click="setZoom(zoom === 'fit' ? 'auto' : 'fit')"><ToolIcon name="fit"/></button>
+        <button class="fit-width" title="Fit width" aria-label="Fit width" :aria-pressed="zoom === 'fit'" @click="zoom = zoom === 'fit' ? 'auto' : 'fit'"><ToolIcon name="fit"/></button>
         <i></i>
         <template v-if="!covered">
+          <template v-if="words">
+            <button class="labelled" :title="pageWords?.scanned ? 'Read this page again (OCR)' : 'Read this page (OCR)'" aria-label="OCR this page" :disabled="!!pageWords?.busy" @click="readPage"><ToolIcon name="scan"/><span class="label">OCR</span></button>
+            <button :title="showWords ? 'Hide word boxes' : 'Show word boxes'" aria-label="Word boxes" :aria-pressed="showWords" @click="showWords = !showWords"><ToolIcon name="boxes"/></button>
+            <i></i>
+          </template>
           <template v-for="tool in tools" :key="tool">
-            <button :title="tool" :aria-label="tool" :aria-pressed="mode === tool" @click="mode = tool">
+            <button :title="tool" :aria-label="tool" :aria-pressed="mode === tool" @click="chooseTool(tool)">
               <ToolIcon :name="icons[tool]"/>
               <b :style="{ background: tool === boxTool ? colour : tool === 'Highlight' ? '#ffd84d' : '#4a7be0' }"></b>
             </button>
@@ -478,11 +637,12 @@ function leaveApp() {
     <template v-if="menu">
       <div class="backdrop" @click="menu = null"></div>
       <div v-if="menu.name === 'colour'" class="menu colours" :style="menu.style" role="group" aria-label="Outline colour">
-        <button v-for="[label, hex] in colours" :key="hex" class="swatch" :style="{ background: hex }" :aria-label="label" :title="label" :aria-pressed="colour === hex" @click="colour = hex; mode = boxTool; menu = null"></button>
+        <button v-for="[label, hex] in colours" :key="hex" class="swatch" :style="{ background: hex }" :aria-label="label" :title="label" :aria-pressed="colour === hex" @click="colour = hex; chooseTool(boxTool); menu = null"></button>
         <label>Custom <input v-model="colour" type="color"></label>
       </div>
       <nav v-else class="menu" :style="menu.style" aria-label="More">
         <strong v-if="name">{{ name }}</strong>
+        <button v-if="count" :disabled="busy || !marks.length" @click="menu = null; download()"><ToolIcon name="download"/>Download annotated PDF</button>
         <RouterLink v-if="words" to="/ideas/pdf-annotator">Draw rectangles instead</RouterLink>
         <RouterLink v-else to="/ideas/pdf-annotator-v2">Click words instead (version 2)</RouterLink>
         <RouterLink to="/private-booking-management">Booking management</RouterLink>
@@ -490,6 +650,8 @@ function leaveApp() {
     </template>
 
     <div class="workspace">
+      <PdfLibrary v-if="libraryOpen" :documents="documents" :current="current?.id" :pdf="pdf" :sizes="sizes" :page="page" :busy="busy"
+        @add="input.click()" @open="chooseDocument" @remove="removeDocument" @go="number => { goTo(number); closeOverlay() }" @go-to="goToDestination"/>
       <section v-if="count && panelOpen" id="selections" class="captures" aria-label="Selections">
         <h2>Selections</h2>
         <div ref="panel" class="cards">
@@ -528,12 +690,11 @@ function leaveApp() {
           </ol>
         </div>
         <footer v-if="words && pageWords && !pageWords.busy && !covered">
-          <span role="status">{{ pageWords.status }}</span>
-          <button v-if="!pageWords.scanned" @click="rescan">Words wrong or missing? Read the page image</button>
+          <span role="status">Page {{ page }}: {{ pageWords.status }}</span>
         </footer>
       </section>
 
-      <div ref="stage" class="stage">
+      <div ref="stage" class="stage" @scroll.passive="look">
         <section v-if="!count" class="welcome">
           <h2>PDF annotator<template v-if="words"> 2</template></h2>
           <p v-if="words">Tap the words you want to practise, hide them, then type or handwrite them back.</p>
@@ -541,41 +702,42 @@ function leaveApp() {
           <button :disabled="busy" @click="input.click()">Choose a PDF</button>
           <p><small>Your file stays in this browser tab.</small></p>
         </section>
-        <div v-show="count" ref="sheet" class="sheet" :style="{ width: sheetWidth + 'px' }">
-          <canvas ref="canvas" aria-label="PDF page preview"></canvas>
-          <svg v-if="viewport" :class="{ locked: !drawing }" :viewBox="'0 0 ' + viewport.width + ' ' + viewport.height" preserveAspectRatio="none"
-            aria-label="Draw on the page" @pointerdown="begin" @pointermove="move" @pointerup="finish" @pointercancel="finish" @touchstart="holdStill" @touchmove="holdStill">
-        <template v-for="(mark,i) in visible" :key="i">
-          <rect v-if="mark.mode === 'Highlight'" v-bind="box(mark.points)" fill="#ffd100" opacity=".35"/>
-          <rect v-else-if="mark.mode === 'Rectangle'" v-bind="box(mark.points)" :class="{ 'active-rectangle': mark === active }" :visibility="covered && mark.capture ? 'hidden' : 'visible'" :fill="words || (mark === active && panelOpen) ? mark.colour : 'none'" :fill-opacity="words ? .25 : .15" :stroke="mark.colour" :stroke-width="words ? 1.2 : 2"/>
-          <polyline v-else :points="mark.points.map(p => p.join(',')).join(' ')" fill="none" stroke="#1f408c" stroke-width="2"/>
-        </template>
-        <g v-if="words && mode === boxTool && !covered">
-          <rect v-for="(word, i) in pageWords?.items" :key="i" class="word" v-bind="word.box" rx="1.5" tabindex="0" role="button"
-            :aria-label="word.text" :aria-pressed="!!wordMark(i)" @click="toggleWord(word, i)" @keydown.enter.space.prevent="toggleWord(word, i)"/>
-        </g>
-      </svg>
-      <template v-if="covered && viewport">
-        <div v-for="mark in covers" :key="captures.indexOf(mark)" class="cover" :class="{ word: words, correct: isCorrect(mark), 'active-cover': mark === active }" :style="coverStyle(mark)">
-          <InkPad v-if="handwriting" class="page-pad" :strokes="mark.ink" v-bind="size(mark)" :aria-label="'Your handwriting for selection ' + (captures.indexOf(mark) + 1)" @start="answerOnPage(mark)" @change="resetCheck(mark)"/>
-          <textarea v-else v-model="mark.answer" :aria-label="'Your text for selection ' + (captures.indexOf(mark) + 1)" :title="mark.capture.text ? '' : 'No text was found here to compare with'"
-            autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" :rows="words ? 1 : 2" @keydown.enter="words && $event.preventDefault()" @focus="answerOnPage(mark)"></textarea>
-          <span v-if="isCorrect(mark)" class="tick" role="img" aria-label="Correct">✓</span>
-        </div>
-      </template>
+        <div v-if="count" class="pages" :style="{ width: layout.width + 'px', height: layout.height + 'px' }">
+          <div v-for="n in nearPages" :key="current.id + ':' + n" class="sheet" :style="pageStyle(n)" :data-page="n">
+            <PdfPage :pdf="pdf" :number="n" :longest="2600"/>
+            <svg :class="{ locked: !drawing, fingers: fingersScroll }" :viewBox="'0 0 ' + sizes[n - 1].width + ' ' + sizes[n - 1].height" preserveAspectRatio="none"
+              :aria-label="'Draw on page ' + n" @pointerdown="begin($event, n)" @pointermove="move" @pointerup="finish" @pointercancel="finish" @touchstart="holdStill" @touchmove="holdStill">
+              <template v-for="(mark,i) in marksOn(n)" :key="i">
+                <rect v-if="mark.mode === 'Highlight'" v-bind="box(mark.points)" fill="#ffd100" opacity=".35"/>
+                <rect v-else-if="mark.mode === 'Rectangle'" v-bind="box(mark.points)" :class="{ 'active-rectangle': mark === active }" :visibility="covered && mark.capture ? 'hidden' : 'visible'" :fill="words || (mark === active && panelOpen) ? mark.colour : 'none'" :fill-opacity="words ? .25 : .15" :stroke="mark.colour" :stroke-width="words ? 1.2 : 2"/>
+                <polyline v-else :points="mark.points.map(p => p.join(',')).join(' ')" fill="none" stroke="#1f408c" stroke-width="2"/>
+              </template>
+              <g v-if="words && showWords && mode === boxTool && !covered">
+                <rect v-for="(word, i) in found[n]?.items" :key="i" class="word" v-bind="word.box" rx="1.5" tabindex="0" role="button"
+                  :aria-label="word.text" :aria-pressed="selectedWords.has(n + ':' + i)" @click="toggleWord(n, word, i)" @keydown.enter.space.prevent="toggleWord(n, word, i)"/>
+              </g>
+            </svg>
+            <template v-if="covered">
+              <div v-for="mark in coversOn(n)" :key="captures.indexOf(mark)" class="cover" :class="{ word: words, correct: isCorrect(mark), 'active-cover': mark === active }" :style="coverStyle(mark)">
+                <InkPad v-if="handwriting" class="page-pad" :strokes="mark.ink" v-bind="size(mark)" :aria-label="'Your handwriting for selection ' + (captures.indexOf(mark) + 1)" @start="answerOnPage(mark)" @change="resetCheck(mark)"/>
+                <textarea v-else v-model="mark.answer" :aria-label="'Your text for selection ' + (captures.indexOf(mark) + 1)" :title="mark.capture.text ? '' : 'No text was found here to compare with'"
+                  autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" :rows="words ? 1 : 2" @keydown.enter="words && $event.preventDefault()" @focus="answerOnPage(mark)"></textarea>
+                <span v-if="isCorrect(mark)" class="tick" role="img" aria-label="Correct">✓</span>
+              </div>
+            </template>
+          </div>
         </div>
       </div>
 
-      <div v-if="error || (busy && !quiet) || (pageWords?.busy && !covered)" class="toast">
+      <div v-if="error || notice || busy || (reading && !covered)" class="toast">
         <p v-if="error" role="alert">{{ error }} <button @click="error = ''">Dismiss</button></p>
-        <p v-else-if="busy" role="status">Processing PDF…</p>
+        <p v-else-if="busy" role="status">Working…</p>
+        <p v-else-if="notice" role="status">{{ notice }}</p>
         <template v-else>
-          <span role="status">{{ pageWords.status }}</span>
-          <template v-if="pageWords.scanned">
-            <!-- Without a value the bar shows activity while the reader loads. -->
-            <progress :value="pageWords.progress ?? undefined" max="1" aria-label="Reading the page image"></progress>
-            <span v-if="pageWords.progress !== null" aria-hidden="true">{{ Math.round(pageWords.progress * 100) }}%</span>
-          </template>
+          <span role="status">Reading page {{ reading[0] }}…</span>
+          <!-- Without a value the bar shows activity while the reader loads. -->
+          <progress :value="reading[1].progress ?? undefined" max="1" aria-label="Reading the page image"></progress>
+          <span v-if="reading[1].progress !== null" aria-hidden="true">{{ Math.round(reading[1].progress * 100) }}%</span>
         </template>
       </div>
     </div>
@@ -606,6 +768,7 @@ button:disabled { cursor: default; opacity: .4; }
 .toolbar button.chevron { min-width: 1.5rem; }
 .toolbar .chevron .icon { width: 1rem; }
 .toolbar b { position: absolute; bottom: .2rem; width: 1.2rem; height: 3px; border-radius: 2px; }
+.toolbar em { position: absolute; top: .3rem; right: .3rem; width: .5rem; height: .5rem; border-radius: 50%; background: #ffd84d; }
 .toolbar i { width: 1px; height: 1.6rem; margin: 0 .35rem; background: #36363d; }
 .toolbar > button:nth-last-child(2) { margin-left: auto; }
 .toolbar .page-number, .toolbar select { height: 2.3rem; font-size: 1rem; color: inherit; background: #131316; border: 1px solid #36363d; border-radius: .4rem; }
@@ -615,6 +778,7 @@ button:disabled { cursor: default; opacity: .4; }
 
 .backdrop { position: fixed; inset: 0; z-index: 2; }
 .menu { position: fixed; z-index: 3; display: grid; gap: .6rem; max-width: 17rem; padding: .9rem 1rem; background: #232328; border: 1px solid #3a3a42; border-radius: .7rem; box-shadow: 0 8px 24px #0008; }
+.menu button:not(.swatch) { display: flex; align-items: center; gap: .5rem; min-height: 2.4rem; padding: 0; border: 0; background: none; color: inherit; text-align: left; }
 .menu strong { overflow-wrap: anywhere; }
 .menu a, .captures a { color: #9dbcff; }
 .menu.colours { grid-auto-flow: column; align-items: center; }
@@ -626,12 +790,13 @@ button:disabled { cursor: default; opacity: .4; }
 .workspace { position: relative; flex: 1; min-height: 0; display: flex; }
 .stage, .cards { overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; touch-action: pan-x pan-y; }
 .still .stage, .still .cards { overflow: hidden; }
-.stage { flex: 1; min-width: 0; padding: .5rem 1rem 2rem; }
-.sheet { container-type: inline-size; position: relative; margin: 0 auto; background: white; color: #163b35; color-scheme: light; box-shadow: 0 2px 16px #000a; }
+.stage { flex: 1; min-width: 0; overflow-anchor: none; }
+.pages { position: relative; }
+.sheet { container-type: inline-size; position: absolute; background: white; color: #163b35; color-scheme: light; box-shadow: 0 2px 16px #000a; }
 .welcome { max-width: 26rem; margin: 18vh auto 0; text-align: center; }
 .welcome button { padding: .7rem 1.4rem; border: 0; border-radius: .6rem; background: #3d6fe0; color: white; }
-canvas { display: block; width: 100%; }
 .sheet > svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+.sheet > svg.fingers { touch-action: pan-x pan-y; }
 .sheet > svg.locked { touch-action: pan-x pan-y; cursor: default; }
 .word { fill: transparent; stroke: #5b7f9e; stroke-width: .6; cursor: pointer; pointer-events: all; outline: none; }
 .word:hover { fill: #1f5fd1; fill-opacity: .15; }
@@ -678,7 +843,11 @@ canvas { display: block; width: 100%; }
 .toast button { margin-left: .5rem; }
 progress { width: 14rem; min-width: 4rem; height: .75rem; accent-color: #5b8bf5; }
 
+@media (max-width: 75rem) {
+  .library { position: absolute; inset: 0 auto 0 0; z-index: 2; width: min(20rem, 85%); box-shadow: 8px 0 24px #0009; }
+}
 @media (max-width: 80rem) {
+  .toolbar i { margin: 0 .05rem; }
   .label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
 @media (max-width: 60rem) {
@@ -691,6 +860,7 @@ progress { width: 14rem; min-width: 4rem; height: .75rem; accent-color: #5b8bf5;
   .score { min-width: 4rem; }
   .captures { width: 17rem; }
 }
+@media (max-width: 48rem) { .toolbar .fit-width, .page-count { display: none; } }
 @media (max-width: 40rem) {
   .workspace { flex-direction: column-reverse; }
   .captures { width: 100%; height: 45%; border-radius: .8rem .8rem 0 0; }
