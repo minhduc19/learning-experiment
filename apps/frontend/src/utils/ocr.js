@@ -5,26 +5,34 @@ import workerPath from 'tesseract.js/dist/worker.min.js?url'
 import corePath from 'tesseract.js-core/tesseract-core-simd-lstm.wasm.js?url'
 import languageUrl from '@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz?url'
 
-let ready
+let ready, jobs = 0
+// Job id → function told how far that image has been read, from 0 to 1.
+const listeners = new Map()
 
 function start() {
   // Tesseract requests <langPath>/eng.traineddata.gz, so vite.config.js keeps that name.
   const langPath = languageUrl.slice(0, languageUrl.lastIndexOf('/'))
   // createWorker never settles when setup fails; errorHandler is its only signal.
   return new Promise((resolve, reject) => {
-    createWorker('eng', 1, { workerPath, corePath, langPath, workerBlobURL: false, cacheMethod: 'none', errorHandler: reject })
+    createWorker('eng', 1, { workerPath, corePath, langPath, workerBlobURL: false, cacheMethod: 'none', errorHandler: reject, logger: report })
       .then(resolve, reject)
   })
 }
 
-async function run(image, output, options = {}) {
+function report({ status, progress, userJobId }) {
+  if (status === 'recognizing text') listeners.get(userJobId)?.(progress)
+}
+
+async function run(image, output, options = {}, onProgress) {
+  const job = 'image-' + ++jobs
+  if (onProgress) listeners.set(job, onProgress)
   ready ||= start()
   try {
-    return (await (await ready).recognize(image, options, output)).data
+    return (await (await ready).recognize(image, options, output, job)).data
   } catch (error) {
     ready = undefined
     throw error
-  }
+  } finally { listeners.delete(job) }
 }
 
 export async function recognise(image) {
@@ -37,7 +45,7 @@ export async function recogniseHandwriting(image, layout) {
   return { text: text.trim(), confidence }
 }
 
-export async function recogniseWords(image) {
-  const { blocks } = await run(image, { blocks: true })
+export async function recogniseWords(image, onProgress) {
+  const { blocks } = await run(image, { blocks: true }, {}, onProgress)
   return (blocks || []).flatMap(b => b.paragraphs).flatMap(p => p.lines).flatMap(l => l.words)
 }

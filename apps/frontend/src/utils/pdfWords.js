@@ -123,11 +123,11 @@ function touching(a, b, size) {
 }
 
 // Words read from the page image, for scans and pages with unusable text.
-export async function scannedWords(pdfPage) {
+export async function scannedWords(pdfPage, onProgress) {
   const { width, height } = pdfPage.getViewport({ scale: 1 })
   const [image, { recogniseWords }] = await Promise.all([screenshot(pdfPage, { x: 0, y: 0, width, height }), import('./ocr')])
   const scale = image.width / width
-  return (await recogniseWords(image))
+  return (await recogniseWords(image, onProgress))
     .filter(word => isWord(word.text) && word.confidence >= 30)
     .map(({ text, bbox }) => ({ text, box: { x: bbox.x0 / scale, y: bbox.y0 / scale, width: (bbox.x1 - bbox.x0) / scale, height: (bbox.y1 - bbox.y0) / scale } }))
 }
