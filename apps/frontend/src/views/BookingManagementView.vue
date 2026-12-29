@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import BookingPages from './BookingPages.vue'
 import { useRoute } from 'vue-router'
 const route = useRoute()
@@ -14,15 +14,41 @@ const pages = [
 ]
 const current = computed(() => pages.find(p => route.path === '/' + p[0]))
 const file = ref(null), busy = ref(false), error = ref(''), success = ref(''), confirm = ref(false)
+const databases = ref([]), active = ref('default'), uploadMode = ref('add'), newName = ref('')
+try { active.value = sessionStorage.getItem('booking.database') || 'default' } catch {}
+function selectDatabase(name) {
+  active.value = name
+  try { sessionStorage.setItem('booking.database', name) } catch {}
+  confirm.value = false
+  success.value = ''
+  error.value = ''
+}
+watch(() => route.path, async path => {
+  if (path !== '/booking-database') return
+  try {
+    const response = await fetch('/api/booking/database/options', { cache: 'no-store' })
+    if (!response.ok) throw new Error('Could not load available databases.')
+    databases.value = await response.json()
+  } catch (e) { error.value = e.message }
+}, { immediate: true })
+const selectedQuery = computed(() => 'booking_db=' + encodeURIComponent(active.value))
 async function replaceDatabase() {
-  if (!file.value || !confirm.value || busy.value) return
+  const adding = uploadMode.value === 'add'
+  if (!file.value || busy.value || (adding ? !newName.value.trim() : !confirm.value)) return
   busy.value = true; error.value = ''; success.value = ''
   try {
     const data = new FormData(); data.append('file', file.value)
-    const response = await fetch('/api/booking/database/upload', { method: 'POST', body: data })
+    const response = await fetch('/api/booking/database/upload?' + (adding ? 'save_as=' + encodeURIComponent(newName.value.trim()) : selectedQuery.value), { method: 'POST', body: data })
     const result = await response.json()
     if (!response.ok) throw new Error(result.detail || 'Database replacement failed')
-    success.value = `${result.message}. Previous database saved as ${result.backup}.`
+    if (adding) {
+      databases.value = [...new Set([...databases.value, result.database])]
+      selectDatabase(result.database)
+      success.value = 'Database added and selected.'
+      newName.value = ''
+    } else {
+      success.value = `${result.message}. Previous database saved as ${result.backup}.`
+    }
     confirm.value = false
   } catch (e) { error.value = e.message } finally { busy.value = false }
 }
@@ -34,7 +60,7 @@ async function replaceDatabase() {
       <div class="workspace-label">YOUR WORKSPACE</div>
       <RouterLink to="/private-booking-management" class="workspace-link" :class="{ selected: !current }">▦ &nbsp; Overview</RouterLink>
       <RouterLink v-for="p in pages" :key="p[0]" :to="'/' + p[0]" class="workspace-link" :class="{ selected: current?.[0] === p[0] }"><span class="nav-number">{{ p[3] }}</span>{{ p[1] }}</RouterLink>
-      <div class="sidebar-footer"><span class="status-dot"></span> SQLite storage<small>Your booking workspace</small><RouterLink to="/">← Back to home</RouterLink></div>
+      <div class="sidebar-footer"><span class="status-dot"></span> SQLite storage<small>Database · {{ active }}</small><RouterLink to="/">← Back to home</RouterLink></div>
     </aside>
     <main class="booking-main">
       <header class="booking-topbar"><span>Workspace <span class="crumb">/</span> {{ current?.[1] || 'Overview' }}</span><RouterLink to="/private-booking-management">Booking management ↗</RouterLink></header>
@@ -45,10 +71,27 @@ async function replaceDatabase() {
       </template>
       <section v-else-if="current[0] === 'booking-database'" class="database-page">
         <span class="eyebrow">WORKSPACE STORAGE</span><h1>Database & backups</h1><p>Keep a copy of your booking data, or restore an existing SQLite database.</p>
-        <article class="database-panel"><h2>Download a snapshot</h2><p>Download a consistent copy of all booking data, including cleaners, sessions, listings and users.</p><a class="booking-primary" href="/api/booking/database/download">Download SQLite database ↓</a></article>
-        <article class="database-panel"><h2>Replace booking database</h2><p>This replaces all booking data. The server validates the file and saves a backup of the current database before replacing it. The learning app database is separate.</p><form @submit.prevent="replaceDatabase"><label for="booking-db-file">SQLite database (up to 256 MiB)</label><input id="booking-db-file" type="file" accept=".db,.sqlite,.sqlite3" required @change="file = $event.target.files[0]; confirm = false"><label class="restore-confirm"><input v-model="confirm" type="checkbox"> I want to replace the current booking database with this file.</label><button class="booking-primary" :disabled="!file || !confirm || busy">{{ busy ? 'Validating and replacing…' : 'Replace database' }}</button></form><p v-if="error" class="database-error" role="alert">{{ error }}</p><p v-if="success" role="status">{{ success }}</p></article>
+        <article class="database-panel">
+          <label for="active-db">Active booking database</label>
+          <select id="active-db" :value="active" :disabled="busy || !databases.length" @change="selectDatabase($event.target.value)">
+            <option v-if="!databases.includes(active)" :value="active">{{ active }}</option>
+            <option v-for="name in databases" :key="name" :value="name">{{ name }}</option>
+          </select>
+          <p>Your selection applies to booking pages, CSV imports and snapshots in this tab.</p>
+        </article>
+        <article class="database-panel"><h2>Download a snapshot</h2><p>Download a consistent copy of all booking data, including cleaners, sessions, listings and users.</p><a class="booking-primary" :href="'/api/booking/database/download?' + selectedQuery">Download SQLite database ↓</a></article>
+        <article class="database-panel"><h2>Import a SQLite database</h2><form @submit.prevent="replaceDatabase">
+          <label for="upload-mode">Import action</label>
+          <select id="upload-mode" v-model="uploadMode" :disabled="busy" @change="confirm = false">
+            <option value="add">Add a separate database</option>
+            <option value="replace">Replace {{ active }} (backup saved first)</option>
+          </select>
+          <label v-if="uploadMode === 'add'">Database name
+            <input v-model.trim="newName" required maxlength="64" :disabled="busy">
+          </label>
+          <label for="booking-db-file">SQLite database (up to 256 MiB)</label><input id="booking-db-file" type="file" accept=".db,.sqlite,.sqlite3" required @change="file = $event.target.files[0]; confirm = false"><label v-if="uploadMode === 'replace'" class="restore-confirm"><input v-model="confirm" type="checkbox"> I want to replace {{ active }} with this file.</label><button class="booking-primary" :disabled="!file || busy || (uploadMode === 'add' ? !newName : !confirm)">{{ busy ? 'Importing…' : uploadMode === 'add' ? 'Add and use database' : 'Replace database' }}</button></form><p v-if="error" class="database-error" role="alert">{{ error }}</p><p v-if="success" role="status">{{ success }}</p></article>
       </section>
-      <BookingPages v-else :key="current[0]" :page="current[0]" />
+      <BookingPages v-else :key="current[0]" :page="current[0]" :database="active" />
     </main>
   </div>
 </template>

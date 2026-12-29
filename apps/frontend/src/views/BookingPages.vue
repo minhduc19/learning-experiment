@@ -1,11 +1,11 @@
 <script setup>
 import { computed, reactive, ref, watch } from 'vue'
-const props = defineProps({ page: String })
+const props = defineProps({ page: String, database: { type: String, default: 'default' } })
 const bookings=ref([]), cleaners=ref([]), sessions=ref([]), listings=ref([]), error=ref(''), notice=ref(''), busy=ref(false), loading=ref(false)
 const search=ref(''), start=ref(''), end=ref(''), cleanerFilter=ref(''), paid=ref(''), selectedCleaner=ref(''), selectedBooking=ref(null), editing=ref(null), chosenFiles=ref([])
 const form=reactive({name:'',email:'',phone:'',rate:0,listing:'',listing_number:'',property_id:null})
 const details=reactive({start:'10:00',finish:'10:00',fix_cost:0,notes:''})
-async function api(path, options={}) { const response=await fetch('/api/booking'+path,options); if(!response.ok){let data;try{data=await response.json()}catch{};throw new Error(typeof data?.detail==='string'?data.detail:JSON.stringify(data?.detail||`Request failed (${response.status})`))} return response.status===204?null:response.json() }
+async function api(path, options={}) { const url = new URL('/api/booking' + path, window.location.origin); url.searchParams.set('booking_db', props.database); const response=await fetch(url,options); if(!response.ok){let data;try{data=await response.json()}catch{};throw new Error(typeof data?.detail==='string'?data.detail:JSON.stringify(data?.detail||`Request failed (${response.status})`))} return response.status===204?null:response.json() }
 const json=(method,data)=>({method,headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})
 async function load(){loading.value=true;error.value='';try{[bookings.value,cleaners.value,sessions.value,listings.value]=await Promise.all(['/bookings/','/cleaners/','/cleaning-sessions/','/listing-metadata/'].map(p=>api(p)))}catch(e){error.value=e.message}finally{loading.value=false}}
 watch(()=>props.page,()=>{selectedBooking.value=null;editing.value=null;notice.value='';search.value='';load()},{immediate:true})

@@ -32,3 +32,5 @@ Vite and production Nginx proxy both the legacy API paths and namespaced paths. 
 ## Validation
 
 Run `PYTHONPATH=apps/backend apps/backend/.venv/bin/python -m pytest apps/backend/tests/booking -q` with `BOOKING_SQLITE_PATH` pointing to a disposable path. The imported reference tests use an isolated in-memory database. Storage tests run separate processes with temporary SQLite files to verify process restart persistence, replacement, backup recovery, download and rejected uploads.
+
+On `/booking-database`, choose **Add a separate database** to import a compatible SQLite file under a unique name. The active database selector applies to booking operations in the current tab and survives refresh. Named files live in the `databases/` directory beside the default SQLite file. Snapshots and restores target the selected database. API requests without the optional `booking_db` query parameter continue using the default.
