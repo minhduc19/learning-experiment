@@ -32,6 +32,9 @@ jobs:
           for page in private-booking-management ideas/pdf-annotator; do
             curl --fail --silent --show-error "$base/$page" | grep -q '<div id="app">'
           done
+          # Browsers block the PDF worker unless it is served as JavaScript.
+          worker=$(docker compose exec -T frontend sh -c 'cd /usr/share/nginx/html && ls assets/pdf.worker*')
+          curl --fail --silent --show-error --output /dev/null --write-out '%{content_type}\n' "$base/$worker" | grep javascript
           curl --fail --silent --show-error -H 'Content-Type: application/json' -d '{"name":"CI cleaner"}' "$base/api/booking/cleaners/"
           docker compose restart backend
           docker compose up -d --wait
