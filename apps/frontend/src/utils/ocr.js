@@ -17,13 +17,21 @@ function start() {
   })
 }
 
-export async function recognise(image) {
+async function run(image, output) {
   ready ||= start()
   try {
-    const { data } = await (await ready).recognize(image)
-    return data.text.trim()
+    return (await (await ready).recognize(image, {}, output)).data
   } catch (error) {
     ready = undefined
     throw error
   }
+}
+
+export async function recognise(image) {
+  return (await run(image, { text: true })).text.trim()
+}
+
+export async function recogniseWords(image) {
+  const { blocks } = await run(image, { blocks: true })
+  return (blocks || []).flatMap(b => b.paragraphs).flatMap(p => p.lines).flatMap(l => l.words)
 }
