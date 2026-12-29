@@ -90,7 +90,7 @@ async function insertFiles(files, after) {
   busy.value = true
   error.value = ''
   undoInsert.value = null
-  let added = 0, combined
+  let added = 0, combined, asPictures
   try {
     for (const file of files) {
       const bytes = new Uint8Array(await file.arrayBuffer())
@@ -101,8 +101,11 @@ async function insertFiles(files, after) {
       catch { error.value ||= `“${file.name}” could not be opened.`; return }
       added += opened.at(-1).pdf.numPages
     }
-    combined = (await insertPdfs(entry.bytes, pdf.value, opened, after)).bytes
-  } catch { error.value = 'These pages could not be inserted. Your PDF is unchanged.' }
+    ({ bytes: combined, asPictures } = await insertPdfs(entry.bytes, pdf.value, opened, after))
+  } catch (problem) {
+    console.error(problem)
+    error.value = `These pages could not be inserted. Your PDF is unchanged. (${problem?.message || problem})`
+  }
   finally {
     opened.forEach(({ task }) => task.destroy())
     busy.value = false
@@ -118,7 +121,7 @@ async function insertFiles(files, after) {
     found: Object.fromEntries(settled.map(([number, words]) => [moved(number), words])),
   }
   if (!await replacePages(item, state, after + 1)) return replacePages(item, before, Math.max(1, after))
-  notify(`${added} ${added === 1 ? 'page' : 'pages'} inserted`, () => replacePages(item, before, Math.max(1, after)))
+  notify(`${added} ${added === 1 ? 'page' : 'pages'} inserted${asPictures ? ' (some as pictures)' : ''}`, () => replacePages(item, before, Math.max(1, after)))
 }
 async function replacePages(item, state, show) {
   const entry = shelf.get(item.id)
@@ -511,7 +514,10 @@ async function download() {
     link.download = name.value.replace(/\.pdf$/i, '') + '-annotated.pdf'
     link.click()
     setTimeout(() => URL.revokeObjectURL(url), 60000)
-  } catch { error.value = 'Could not export this PDF. Your marks are still here.' }
+  } catch (problem) {
+    console.error(problem)
+    error.value = `Could not export this PDF. Your marks are still here. (${problem?.message || problem})`
+  }
   finally { busy.value = false }
 }
 onBeforeUnmount(() => {
@@ -710,7 +716,7 @@ function leaveApp() {
       </div>
       <nav v-else class="menu" :style="menu.style" aria-label="More">
         <strong v-if="name">{{ name }}</strong>
-        <button v-if="count" :disabled="busy || !marks.length" @click="menu = null; download()"><ToolIcon name="download"/>Download annotated PDF</button>
+        <button v-if="count" :disabled="busy" @click="menu = null; download()"><ToolIcon name="download"/>Download annotated PDF</button>
         <RouterLink v-if="words" to="/ideas/pdf-annotator">Draw rectangles instead</RouterLink>
         <RouterLink v-else to="/ideas/pdf-annotator-v2">Click words instead (version 2)</RouterLink>
         <RouterLink to="/private-booking-management">Booking management</RouterLink>
