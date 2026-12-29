@@ -109,7 +109,12 @@ jobs:
           trap 'status=$?; deployment_diagnostics; exit "$status"' ERR
           export DEEPSEEK="$(cat "$HOME/github-actions/learning-experiment.deepseek")"
           export ELEVEN="$(cat "$HOME/github-actions/learning-experiment.eleven")"
-          docker compose -p learning-experiment up --build -d --wait --wait-timeout 180
+          # Build one image at a time: parallel builds overload the droplet. The
+          # corpus services share the backend Dockerfile and reuse its cached layers.
+          for service in backend corpus-migrate corpus-worker frontend; do
+            docker compose -p learning-experiment build "$service" </dev/null
+          done
+          docker compose -p learning-experiment up --no-build -d --wait --wait-timeout 180
           curl --fail --silent --show-error --retry 5 --retry-connrefused --retry-delay 2 \
             http://127.0.0.1:8080/api/health/db
           docker compose -p learning-experiment ps

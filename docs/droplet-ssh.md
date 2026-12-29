@@ -6,8 +6,9 @@ The droplet needs Bash, Git, curl, flock, Docker Engine, and the Docker Compose 
 
 Deployments are serialized. Pushes to `main` deploy automatically; the manual
 **Run workflow** trigger can deploy the selected `main` commit again. The workflow
+builds each image in turn, because parallel builds overload the droplet. It then
 starts PostgreSQL, runs corpus migrations, and starts the backend, corpus worker,
-and frontend with `docker compose -p learning-experiment up --build -d --wait
+and frontend with `docker compose -p learning-experiment up --no-build -d --wait
 --wait-timeout 180`. It checks `/api/health/db` afterward. The fixed Compose project
 name reuses the named database and file-storage volumes across deployments.
 

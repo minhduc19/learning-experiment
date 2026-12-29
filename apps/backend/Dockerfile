@@ -5,7 +5,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 libg
     && rm -rf /var/lib/apt/lists/*
 COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /app
-ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy PATH="/app/.venv/bin:$PATH"
+# Bytecode is not precompiled: it exceeds uv's 60s per-file limit on the droplet.
+ENV UV_LINK_MODE=copy PATH="/app/.venv/bin:$PATH"
 COPY apps/backend/pyproject.toml apps/backend/uv.lock ./
 RUN --mount=type=secret,id=proxy_ca \
     if [ -f /run/secrets/proxy_ca ]; then export SSL_CERT_FILE=/run/secrets/proxy_ca; fi; \
@@ -21,6 +22,6 @@ RUN mkdir -p /app/data/booking /app/data/readings /app/data/corpus && chown -R 1
 ENV READING_DATA_DIR=/app/data/readings CORPUS_DATA_DIR=/app/data/corpus
 USER 10001:10001
 EXPOSE 8000
-HEALTHCHECK --interval=10s --timeout=8s --start-period=10s --retries=3 \
+HEALTHCHECK --interval=10s --timeout=8s --start-period=40s --retries=3 \
   CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/db', timeout=7)"]
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
