@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { PDFDocument, rgb } from 'pdf-lib'
+import InkPad from '../components/InkPad.vue'
 import { matches } from '../utils/answers'
 import { embeddedText, screenshot } from '../utils/pdfRegion'
 
@@ -16,11 +17,12 @@ const name = ref(''), page = ref(1), count = ref(0), mode = ref(tools[0])
 const colours = [['Red', '#d92d20'], ['Orange', '#e8730c'], ['Green', '#12803c'], ['Blue', '#1f5fd1'], ['Black', '#111111']]
 const colour = ref(colours[0][1])
 const marks = ref([]), redoStack = ref([]), stroke = ref(null)
-const busy = ref(false), error = ref('')
+const busy = ref(false), quiet = ref(false), error = ref('')
 let bytes, documentTask, disposed = false, pointer = null
 const captures = computed(() => marks.value.filter(m => m.capture))
 const panelOpen = ref(false), active = ref(null), sheet = ref(null)
-const covered = ref(false)
+const covered = ref(false), answerMode = ref('Type'), panel = ref(null)
+const handwriting = computed(() => answerMode.value === 'Handwrite')
 const correct = computed(() => captures.value.filter(isCorrect).length)
 // Larger covers go first so a rectangle inside another stays clickable.
 const covers = computed(() => captures.value.filter(m => m.page === page.value)
@@ -82,12 +84,13 @@ async function openFile(event) {
   if (documentTask === next) findWords(1)
 }
 
-async function navigate(number) {
+async function navigate(number, silent = false) {
+  quiet.value = silent
   busy.value = true
   error.value = ''
   try { await render(await documentTask.promise, number) }
   catch { error.value = 'This page could not be displayed.' }
-  finally { busy.value = false }
+  finally { busy.value = false; quiet.value = false }
   findWords(page.value)
 }
 
@@ -128,7 +131,7 @@ function toggleWord({ text, box: { x, y, width, height } }, order) {
     marks.value = marks.value.filter(m => m !== mark)
     return
   }
-  marks.value.push({ page: page.value, mode: 'Rectangle', order, points: [[x - 1, y - .5], [x + width + 1, y + height + .5]], colour: colour.value, answer: '', capture: { image: '', text, status: '', copied: false } })
+  marks.value.push({ page: page.value, mode: 'Rectangle', order, points: [[x - 1, y - .5], [x + width + 1, y + height + .5]], colour: colour.value, answer: '', ink: [], capture: { image: '', text, status: '', copied: false } })
   active.value = marks.value.at(-1)
 }
 
@@ -178,6 +181,8 @@ function box([[x,y],[a,b]]) {
 async function capture(mark) {
   const area = box(mark.points), task = documentTask
   if (area.width < 4 || area.height < 4) return
+  mark.answer = ''
+  mark.ink = []
   mark.capture = { image: '', text: '', status: 'Reading text…', copied: false }
   active.value = mark
   panelOpen.value = true
@@ -205,9 +210,55 @@ async function showSelection(mark) {
   await nextTick()
   const target = sheet.value.querySelector(covered.value ? '.active-cover' : '.active-rectangle')
   target?.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' })
-  if (covered.value) target?.querySelector('textarea').focus({ preventScroll: true })
+  if (covered.value) target?.querySelector('textarea')?.focus({ preventScroll: true })
 }
-function isCorrect(mark) { return matches(mark.answer || '', mark.capture.text) }
+// Answering in the list brings the matching box on the page into view, and the reverse.
+async function answerInList(mark) {
+  if (active.value === mark && mark.page === page.value) return
+  active.value = mark
+  if (mark.page !== page.value && !busy.value) await navigate(mark.page, true)
+  await nextTick()
+  // Never scroll under a moving pen, or on narrow screens where the list is below the page.
+  if (handwriting.value || active.value !== mark || !matchMedia('(min-width: 64rem)').matches) return
+  sheet.value.querySelector('.active-cover')?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
+}
+async function answerOnPage(mark) {
+  active.value = mark
+  await nextTick()
+  const card = panel.value?.querySelector('li.active')
+  if (!card) return
+  const outer = panel.value.getBoundingClientRect(), inner = card.getBoundingClientRect()
+  if (inner.top < outer.top) panel.value.scrollTop += inner.top - outer.top - 4
+  else if (inner.bottom > outer.bottom) panel.value.scrollTop += inner.bottom - outer.bottom + 4
+}
+function chooseAnswerMode(choice) {
+  answerMode.value = choice
+  // Handwriting is checked from the list.
+  if (choice === 'Handwrite') panelOpen.value = true
+}
+function resetCheck(mark) {
+  mark.revealed = false
+  mark.known = false
+}
+function undoInk(mark) {
+  mark.ink.pop()
+  resetCheck(mark)
+}
+function clearInk(mark) {
+  mark.ink = []
+  resetCheck(mark)
+}
+function coveredLabel(mark) {
+  if (isCorrect(mark)) return '✓ ' + mark.capture.text
+  if (handwriting.value) return mark.revealed ? 'Answer: ' + (mark.capture.text || 'no text found') : mark.ink.length ? 'Written' : 'Covered'
+  return mark.answer ? 'Not matching yet' : 'Covered'
+}
+// Handwriting is marked by the learner; typing is compared with the text.
+function isCorrect(mark) { return handwriting.value ? !!mark.known : matches(mark.answer || '', mark.capture.text) }
+function size(mark) {
+  const { width, height } = box(mark.points)
+  return { width, height }
+}
 function area(mark) {
   const { width, height } = box(mark.points)
   return width * height
@@ -223,7 +274,7 @@ function coverStyle(mark) {
     '--writing': Math.min(height / lines * (props.words ? .7 : .6), props.words ? 40 : 16) / sheetSize.width * 100 + 'cqw',
   }
 }
-function clearAnswers() { captures.value.forEach(mark => { mark.answer = '' }) }
+function clearAnswers() { captures.value.forEach(mark => { mark.answer = ''; clearInk(mark) }) }
 function releaseImages() { imageUrls.splice(0).forEach(url => URL.revokeObjectURL(url)) }
 function copyText(event, result) {
   // The Clipboard API is unavailable on plain HTTP, so copy the selected field.
@@ -277,7 +328,7 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
       <button :disabled="busy" @click="input.click()">Open PDF</button>
       <strong>{{ name }}</strong>
     </div>
-    <p v-if="busy" role="status">Processing PDF…</p>
+    <p v-if="busy && !quiet" role="status">Processing PDF…</p>
     <p v-if="error" role="alert">{{ error }}</p>
     <fieldset v-if="count" :disabled="busy" class="tools">
       <legend>Page tools</legend>
@@ -295,6 +346,9 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
       </template>
       <button v-if="captures.length" :aria-pressed="covered" @click="covered = !covered">{{ words ? (covered ? 'Show selection' : 'Hide selection') : (covered ? 'Uncover rectangles' : 'Cover rectangles') }}</button>
       <template v-if="covered">
+        <div class="colours" role="group" aria-label="Answer by">
+          <button v-for="choice in ['Type', 'Handwrite']" :key="choice" :aria-pressed="answerMode === choice" @click="chooseAnswerMode(choice)">{{ choice }}</button>
+        </div>
         <button @click="clearAnswers">Clear answers</button>
         <span role="status">{{ correct }} of {{ captures.length }} correct</span>
       </template>
@@ -306,17 +360,30 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
       <button v-if="!pageWords.busy && !pageWords.scanned" @click="rescan">Words wrong or missing? Read the page image</button>
     </div>
     <div v-show="count" class="workspace" :class="{ 'with-selections': showPanel }">
-    <section v-if="showPanel" id="selections" class="captures" aria-label="Selections">
+    <section v-if="showPanel" ref="panel" id="selections" class="captures" aria-label="Selections">
       <h2>Selections</h2>
       <p v-if="!captures.length">Click a word on the page to select it. Click it again to deselect it.</p>
       <ol>
         <li v-for="(mark, i) in captures" :key="i" :class="{ active: mark === active }" :style="{ borderLeftColor: mark.colour }">
           <button class="selection" :disabled="busy" :aria-current="mark === active" title="Go to this rectangle" @click="showSelection(mark)">
             <small>{{ i + 1 }} · Page {{ mark.page }}</small>
-            <span v-if="covered">{{ isCorrect(mark) ? '✓ ' + mark.capture.text : mark.answer ? 'Not matching yet' : 'Covered' }}</span>
+            <span v-if="covered">{{ coveredLabel(mark) }}</span>
             <span v-else>{{ mark.capture.text || mark.capture.status || 'No text' }}</span>
           </button>
-          <div v-if="mark === active && !covered" class="selection-details">
+          <div v-if="covered" class="selection-details">
+            <template v-if="handwriting">
+              <InkPad class="list-pad" :strokes="mark.ink" v-bind="size(mark)" :aria-label="'Handwriting for selection ' + (i + 1)" @start="answerInList(mark)" @change="resetCheck(mark)"/>
+              <div class="capture-actions">
+                <button :disabled="!mark.ink.length" @click="undoInk(mark)">Undo</button>
+                <button :disabled="!mark.ink.length" @click="clearInk(mark)">Clear</button>
+                <button v-if="!mark.revealed" @click="mark.revealed = true">Check</button>
+                <button v-else :aria-pressed="!!mark.known" @click="mark.known = !mark.known">I got it right</button>
+              </div>
+            </template>
+            <textarea v-else v-model="mark.answer" class="list-answer" :aria-label="'Type selection ' + (i + 1)" placeholder="Type your answer"
+              autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" :rows="words ? 1 : 2" @keydown.enter="words && $event.preventDefault()" @focus="answerInList(mark)"></textarea>
+          </div>
+          <div v-else-if="mark === active" class="selection-details">
             <img v-if="mark.capture.image" :src="mark.capture.image" :alt="'Screenshot of selection ' + (i + 1)">
             <p v-if="mark.capture.text && mark.capture.status" role="status">{{ mark.capture.status }}</p>
             <textarea v-if="mark.capture.text" v-model="mark.capture.text" :aria-label="'Text in selection ' + (i + 1)" rows="4" @input="mark.capture.copied = false"></textarea>
@@ -344,8 +411,9 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
       </svg>
       <template v-if="covered && viewport">
         <div v-for="mark in covers" :key="captures.indexOf(mark)" class="cover" :class="{ word: words, correct: isCorrect(mark), 'active-cover': mark === active }" :style="coverStyle(mark)">
-          <textarea v-model="mark.answer" :aria-label="'Your text for selection ' + (captures.indexOf(mark) + 1)" :title="mark.capture.text ? '' : 'No text was found here to compare with'"
-            autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" :rows="words ? 1 : 2" @keydown.enter="words && $event.preventDefault()" @focus="active = mark"></textarea>
+          <InkPad v-if="handwriting" class="page-pad" :strokes="mark.ink" v-bind="size(mark)" :aria-label="'Your handwriting for selection ' + (captures.indexOf(mark) + 1)" @start="answerOnPage(mark)" @change="resetCheck(mark)"/>
+          <textarea v-else v-model="mark.answer" :aria-label="'Your text for selection ' + (captures.indexOf(mark) + 1)" :title="mark.capture.text ? '' : 'No text was found here to compare with'"
+            autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" :rows="words ? 1 : 2" @keydown.enter="words && $event.preventDefault()" @focus="answerOnPage(mark)"></textarea>
           <span v-if="isCorrect(mark)" class="tick" role="img" aria-label="Correct">✓</span>
         </div>
       </template>
@@ -368,8 +436,8 @@ button:disabled { cursor: default; }
 .workspace { display: grid; gap: 1.5rem; align-items: start; }
 .sheet { container-type: inline-size; position: relative; width: 100%; max-width: 54rem; margin: 0 auto; box-shadow: 0 2px 12px #0002; }
 canvas { display: block; width: 100%; }
-svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
-svg.locked { touch-action: auto; cursor: default; }
+.sheet > svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+.sheet > svg.locked { touch-action: auto; cursor: default; }
 .word { fill: transparent; stroke: #5b7f9e; stroke-width: .6; cursor: pointer; pointer-events: all; outline: none; }
 .word:hover { fill: #1f5fd1; fill-opacity: .15; }
 .word:focus-visible { stroke: #28543e; stroke-width: 1.6; }
@@ -379,7 +447,11 @@ svg.locked { touch-action: auto; cursor: default; }
 .cover.word { border-width: 1px; }
 .cover.word textarea { padding: 0 1px; overflow: hidden; white-space: nowrap; line-height: 1.2; font-size: max(9px, var(--writing)); }
 .cover.word .tick { top: -.5rem; right: -.5rem; width: .9rem; height: .9rem; font-size: .6rem; }
+.cover.active-cover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--colour) 40%, transparent); }
+.page-pad { height: 100%; }
+.list-pad { max-height: 14rem; border: 1px solid #bfcec6; border-radius: .35rem; background: white; }
 .cover.correct { border-color: #12803c; box-shadow: 0 0 0 1px #12803c; }
+.cover.correct.active-cover { box-shadow: 0 0 0 3px #12803c66; }
 .tick { position: absolute; top: -.7rem; right: -.7rem; display: grid; place-items: center; width: 1.3rem; height: 1.3rem; border-radius: 50%; background: #12803c; color: white; font-size: .85rem; line-height: 1; pointer-events: none; }
 .captures { order: 1; }
 .captures h2 { margin: 0; font-size: 1.1rem; }
@@ -395,6 +467,7 @@ svg.locked { touch-action: auto; cursor: default; }
 .selection-details p { margin: 0; font-size: .85rem; }
 .captures img { max-width: 100%; max-height: 10rem; justify-self: start; border: 1px solid #dce6dc; }
 .captures textarea { width: 100%; resize: vertical; }
+.captures .list-answer { padding: .4rem .5rem; font: inherit; font-size: 1rem; }
 .capture-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 @media (min-width: 64rem) {
   .with-selections { grid-template-columns: 18rem minmax(0, 1fr); }
