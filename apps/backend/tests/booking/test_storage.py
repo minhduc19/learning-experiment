@@ -65,3 +65,21 @@ for path in ['/bookings/', '/bookings/checkout/', '/bookings/bulk-upload/', '/bo
 for asset in ['vendor/jquery.min.js', 'vendor/bootstrap.min.js', 'vendor/bootstrap.min.css', 'workspace.css']:
     assert client.get('/api/booking/assets/' + asset).status_code == 200
 ''')
+
+def test_select_named_database_without_replacing_default(tmp_path):
+    run(tmp_path, '''
+legacy = client.get('/database/download').content
+upload = {'file': ('booking.db', legacy)}
+assert client.post('/database/upload?save_as=Guesthouse', files=upload).status_code == 200
+assert client.post('/database/upload?save_as=Guesthouse', files=upload).status_code == 409
+assert client.get('/database/options').json() == ['default', 'Guesthouse']
+params = {'booking_db': 'Guesthouse'}
+assert client.post('/api/booking/cleaners/', params=params, json={'name': 'Local cleaner'}).status_code == 200
+assert client.get('/cleaners/').json() == []
+assert client.get('/cleaners/', params=params).json()[0]['name'] == 'Local cleaner'
+assert client.get('/database/download', params=params).content != legacy
+assert client.post('/database/upload', params=params, files=upload).status_code == 200
+assert client.get('/cleaners/', params=params).json() == []
+assert client.get('/cleaners/?booking_db=missing').status_code == 404
+assert client.get('/database/download', params={'booking_db': '../booking'}).status_code == 400
+''')
