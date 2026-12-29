@@ -97,7 +97,7 @@ async function navigate(number, silent = false) {
 async function findWords(number, scan = false) {
   if (!props.words || (found.value[number] && !scan)) return
   const task = documentTask
-  found.value[number] = { items: [], status: scan ? 'Reading the page image…' : 'Finding words…', scanned: scan, busy: true }
+  found.value[number] = { items: [], status: scan ? 'Reading the page image…' : 'Finding words…', scanned: scan, busy: true, progress: null }
   const result = found.value[number]
   try {
     const { embeddedWords, scannedWords } = await import('../utils/pdfWords')
@@ -106,7 +106,7 @@ async function findWords(number, scan = false) {
     if (!items.length) {
       result.scanned = true
       result.status = 'Reading the page image…'
-      items = await scannedWords(pdfPage)
+      items = await scannedWords(pdfPage, progress => { result.progress = progress })
     }
     result.items = items
     result.status = !items.length ? 'No words found on this page.'
@@ -373,6 +373,11 @@ onBeforeUnmount(() => { disposed = true; releaseImages(); documentTask?.destroy(
     </fieldset>
     <div v-if="words && pageWords && !covered" class="tools">
       <span role="status">{{ pageWords.status }}</span>
+      <template v-if="pageWords.busy && pageWords.scanned">
+        <!-- Without a value the bar shows activity while the reader loads. -->
+        <progress :value="pageWords.progress ?? undefined" max="1" aria-label="Reading the page image"></progress>
+        <span v-if="pageWords.progress !== null" aria-hidden="true">{{ Math.round(pageWords.progress * 100) }}%</span>
+      </template>
       <button v-if="!pageWords.busy && !pageWords.scanned" @click="rescan">Words wrong or missing? Read the page image</button>
     </div>
     <div v-show="count" class="workspace" :class="{ 'with-selections': showPanel }">
@@ -447,6 +452,7 @@ fieldset { border: 1px solid #bfcec6; border-radius: .6rem; padding: 1rem; }
 button { cursor: pointer; padding: .45rem .8rem; }
 button[aria-pressed=true] { background: #28543e; color: white; }
 button:disabled { cursor: default; }
+progress { flex: 0 1 18rem; height: .75rem; accent-color: #28543e; }
 .colours, .colours label { display: flex; align-items: center; gap: .4rem; }
 .colours .swatch { width: 1.9rem; height: 1.9rem; padding: 0; border: 2px solid white; border-radius: 50%; box-shadow: 0 0 0 1px #bfcec6; }
 .colours .swatch[aria-pressed=true] { box-shadow: 0 0 0 3px #28543e; }
