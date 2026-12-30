@@ -4,12 +4,15 @@ import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { rgb } from '@cantoo/pdf-lib'
 import { onBeforeRouteLeave } from 'vue-router'
+import InkActions from '../components/InkActions.vue'
 import InkPad from '../components/InkPad.vue'
 import PdfLibrary from '../components/PdfLibrary.vue'
 import PdfPage from '../components/PdfPage.vue'
 import ToolIcon from '../components/ToolIcon.vue'
 import { matches } from '../utils/answers'
+import { bubbleSize, fitsAbove, placeBubble } from '../utils/bubble'
 import { readInk } from '../utils/handwriting'
+import { padShape, padWidth } from '../utils/inkRows'
 import { fingerprint, removeSaved, revisionOf, saveAll, savedDocuments, savedFile } from '../utils/library'
 import { basic, bestForInk, engineName, engines, loadEngine } from '../utils/ocr'
 import { editPdf, insertPdfs } from '../utils/pdfEdit'
@@ -308,18 +311,18 @@ async function save() {
 // Edits are saved by themselves once the pen, finger or mouse has rested for a moment.
 const REST = 1500
 let paused = false, saveTimer, lastTouch = 0
-const waiting = computed(() => documents.value.some(item => item.dirty && !item.conflict))
+const hasEdits = computed(() => documents.value.some(item => item.dirty && !item.conflict))
 const saveEdits = () => store(() => documents.value.filter(item => (item.dirty || item.moved) && !item.conflict))
 function noteTouch() { lastTouch = performance.now() }
 function scheduleSave() {
   clearTimeout(saveTimer)
-  if (!waiting.value || paused || disposed) return
+  if (!hasEdits.value || paused || disposed) return
   saveTimer = setTimeout(async () => {
     if (!busy.value && performance.now() - lastTouch >= REST) await saveEdits()
     scheduleSave()
   }, REST)
 }
-watch([waiting, signature], scheduleSave)
+watch([hasEdits, signature], scheduleSave)
 // The place in the PDF is saved when leaving, not after every scroll.
 watch([() => current.value?.id, page, covered, answerMode], ([id], [before]) => { if (id && id === before) current.value.moved = true })
 function saveWhenHidden() { if (document.visibilityState === 'hidden' && !paused) saveEdits() }
@@ -620,8 +623,7 @@ async function readCapture(mark, engine) {
   result.busy = false
 }
 async function showSelection(mark) {
-  active.value = mark
-  showMark(mark)
+  openCard(mark)
   await nextTick()
   if (covered.value) stage.value.querySelector('.active-cover textarea')?.focus({ preventScroll: true })
 }
@@ -635,14 +637,22 @@ function answerInList(mark) {
 }
 // Tapping anywhere in a card shows its place in the PDF.
 function openCard(mark) {
+  if (inBubble.value) return openBubble(mark)
   active.value = mark
   showMark(mark)
 }
 // Scroll the PDF to a mark. Its page may not be drawn yet, so work from the layout.
-function showMark(mark) {
-  const pane = stage.value, { tops, scale, width } = layout.value, area = box(mark.points)
-  const top = tops[mark.page - 1] + area.y * scale, height = area.height * scale
-  const left = (width - sizes.value[mark.page - 1].width * scale) / 2 + area.x * scale, across = area.width * scale
+function showMark(mark) { showArea(mark, placeOf(mark)) }
+// A mark's rectangle, measured from the top left of all the pages.
+function placeOf(mark) {
+  const { tops, scale, width } = layout.value, area = box(mark.points)
+  return {
+    x: (width - sizes.value[mark.page - 1].width * scale) / 2 + area.x * scale, y: tops[mark.page - 1] + area.y * scale,
+    width: area.width * scale, height: area.height * scale,
+  }
+}
+function showArea(mark, { x: left, y: top, width: across, height }) {
+  const pane = stage.value
   const options = { behavior: mark.page >= near.value[0] && mark.page <= near.value[1] ? 'smooth' : 'instant' }
   if (top < pane.scrollTop || top + height > pane.scrollTop + pane.clientHeight) options.top = top - Math.max(8, (pane.clientHeight - height) / 2)
   if (left < pane.scrollLeft || left + across > pane.scrollLeft + pane.clientWidth) options.left = left - Math.max(8, (pane.clientWidth - across) / 2)
@@ -672,10 +682,47 @@ function reveal(pane, target) {
 function chooseAnswerMode(choice) {
   answerMode.value = choice
   if (choice !== 'Handwrite') return
-  // Handwriting is checked from the list.
-  panelOpen.value = true
+  // The bubble has its own buttons, so the list makes way for the page.
+  panelOpen.value = inkPlace.value === 'Side bar'
   prepareInk()
 }
+// Where to handwrite: in the side bar, or in a bubble that points to the selection. Remembered in this browser.
+const INK_PLACE = 'pdf-annotator-handwriting-place'
+const inkPlaces = [['Side bar', 'sidebar'], ['Bubble', 'bubble']]
+let rememberedPlace
+try { rememberedPlace = localStorage.getItem(INK_PLACE) } catch { /* Storage can be blocked. */ }
+const inkPlace = ref(inkPlaces.some(([place]) => place === rememberedPlace) ? rememberedPlace : 'Side bar')
+const inBubble = computed(() => covered.value && handwriting.value && inkPlace.value === 'Bubble')
+function chooseInkPlace(place) {
+  inkPlace.value = place
+  try { localStorage.setItem(INK_PLACE, place) } catch { /* Used until the page closes. */ }
+  chooseAnswerMode('Handwrite')
+  if (place === 'Bubble' && captures.value.includes(active.value)) nextTick(() => openBubble(active.value))
+}
+// The mark whose bubble is open, and whether the bubble goes above it.
+const bubbleFor = ref(null), bubbleAbove = ref(true)
+const bubble = computed(() => {
+  const mark = bubbleFor.value
+  if (!inBubble.value || !captures.value.includes(mark)) return null
+  const measures = bubbleMeasures(mark), place = placeBubble(placeOf(mark), measures, bubbleAbove.value, layout.value.width)
+  return { mark, above: place.above, style: { left: place.left + 'px', top: place.top + 'px', width: measures.width + 'px', '--tail': place.tail + 'px', '--colour': mark.colour } }
+})
+const bubbleMeasures = mark => bubbleSize(padShape(mark.capture.text), stageWidth.value)
+function openBubble(mark) {
+  const pane = stage.value, area = placeOf(mark), measures = bubbleMeasures(mark)
+  bubbleAbove.value = fitsAbove(area, measures, { top: pane.scrollTop, height: pane.clientHeight })
+  active.value = bubbleFor.value = mark
+  const { left, above } = placeBubble(area, measures, bubbleAbove.value, layout.value.width)
+  showArea(mark, { x: left, width: measures.width, y: above ? area.y - measures.height : area.y, height: area.height + measures.height })
+}
+// Tapping the page closes the bubble, but a palm lifted while writing does not.
+function leaveBubble(event) {
+  if (!writing.value && !event.target.closest('.bubble, .cover')) bubbleFor.value = null
+}
+watch(covered, now => {
+  bubbleFor.value = null
+  if (now && inBubble.value) panelOpen.value = false
+})
 // The engine for handwriting, remembered in this browser.
 const INK_ENGINE = 'pdf-annotator-handwriting-ocr'
 let remembered
@@ -683,7 +730,29 @@ try { remembered = localStorage.getItem(INK_ENGINE) } catch { /* Storage can be 
 const inkEngine = ref(engineName(remembered) ? remembered : bestForInk)
 // Load early so the first check is quick. A failure is reported when checking.
 function prepareInk() { loadEngine(inkEngine.value).then(engine => engine.prepare()).catch(() => {}) }
+// Handwriting is checked by itself once the pen has rested for a moment.
+const PAUSE = 600, waiting = new Map()
+let lastCheck = Promise.resolve()
+function checkSoon(mark) {
+  stopWaiting(mark)
+  if (!mark.ink.length || !mark.capture.text) return
+  const timer = setTimeout(() => {
+    // One at a time, so a slow engine never builds up a queue of outdated readings.
+    lastCheck = lastCheck.then(() => {
+      // More writing, or pressing Check, replaces this one.
+      if (disposed || waiting.get(mark) !== timer) return
+      waiting.delete(mark)
+      if (!mark.check && !mark.known) return checkInk(mark)
+    })
+  }, PAUSE)
+  waiting.set(mark, timer)
+}
+function stopWaiting(mark) {
+  clearTimeout(waiting.get(mark))
+  waiting.delete(mark)
+}
 function resetCheck(mark) {
+  stopWaiting(mark)
   mark.check = null
   mark.revealed = false
   mark.known = false
@@ -701,14 +770,16 @@ async function checkInk(mark, engine = inkEngine.value) {
   // Changing the ink replaces mark.check, which discards this result.
   const check = mark.check
   try {
-    const { text, correct } = await readInk(mark.ink, mark.capture.text, engine, (part, stage) => { check.status = `${stage}… ${Math.round(part * 100)}%` })
+    const { text, correct } = await readInk(mark.ink, padWidth(size(mark)), mark.capture.text, engine, (part, stage) => { check.status = `${stage}… ${Math.round(part * 100)}%` }, () => mark.check === check)
     if (mark.check !== check) return
     mark.known = correct
-    check.status = correct ? '' : text ? `✗ Read as “${text}”` : 'Not readable. Write larger.'
+    check.status = correct ? '' : text ? `Read as “${text}”` : 'Not readable yet. Write larger.'
   } catch (problem) {
     console.error(problem)
     if (engine !== basic && mark.check === check) {
-      error.value = `${engineName(engine)} could not start, so Basic was used. (${problem?.message || problem})`
+      // Keep to Basic, or every pause would fail again.
+      inkEngine.value = basic
+      error.value = `${engineName(engine)} could not start, so Basic is used now. (${problem?.message || problem})`
       return checkInk(mark, basic)
     }
     check.status = 'Check failed. Try again.'
@@ -718,6 +789,7 @@ async function checkInk(mark, engine = inkEngine.value) {
 function undoInk(mark) {
   mark.ink.pop()
   resetCheck(mark)
+  checkSoon(mark)
 }
 function clearInk(mark) {
   mark.ink = []
@@ -729,7 +801,7 @@ function coveredLabel(mark) {
   if (mark.revealed) return 'Answer: ' + (mark.capture.text || 'no text found')
   return mark.check ? mark.check.status : mark.ink.length ? 'Written' : 'Covered'
 }
-// Handwriting is read when the learner presses Check, and they can overrule a misreading.
+// The learner can overrule a misreading of their handwriting.
 function isCorrect(mark) { return handwriting.value ? !!mark.known : matches(mark.answer || '', mark.capture.text) }
 function size(mark) {
   const { width, height } = box(mark.points)
@@ -928,7 +1000,7 @@ function leaveApp() {
 
 <template>
   <main ref="root" class="annotator" :class="{ still: still || writing, 'apple-fullscreen': apple && fullscreen }"
-    @gesturestart.prevent @focusout="settle" @keydown.esc="menu = null">
+    @gesturestart.prevent @focusout="settle" @keydown.esc="menu ? menu = null : bubbleFor = null">
     <h1 class="hidden">PDF annotator<template v-if="words"> 2</template></h1>
     <input ref="input" hidden type="file" accept=".pdf,application/pdf" multiple @change="addFiles">
     <input ref="backupInput" hidden type="file" accept=".zip,application/zip" aria-label="Backup file" @change="restoreBackup">
@@ -968,6 +1040,11 @@ function leaveApp() {
         </template>
         <template v-else>
           <button v-for="[choice, icon] in [['Type', 'type'], ['Handwrite', 'pen']]" :key="choice" class="labelled" :title="choice" :aria-pressed="answerMode === choice" @click="chooseAnswerMode(choice)"><ToolIcon :name="icon"/><span class="label">{{ choice }}</span></button>
+          <template v-if="handwriting">
+            <i></i>
+            <button v-for="[place, icon] in inkPlaces" :key="place" class="labelled" :title="place === 'Bubble' ? 'Write in a bubble next to the selection' : 'Write in the side bar'" :aria-label="place" :aria-pressed="inkPlace === place" @click="chooseInkPlace(place)"><ToolIcon :name="icon"/><span class="label">{{ place }}</span></button>
+            <i></i>
+          </template>
           <button title="Clear answers" aria-label="Clear answers" @click="clearAnswers"><ToolIcon name="clear"/></button>
         </template>
         <i></i>
@@ -1022,20 +1099,12 @@ function leaveApp() {
               </button>
               <button class="delete" title="Delete selection" :aria-label="'Delete selection ' + (i + 1)" @click.stop="deleteSelection(mark)"><ToolIcon name="clear"/></button>
               <div v-if="covered" class="selection-details">
-                <InkPad v-if="handwriting" class="list-pad" :strokes="mark.ink" v-bind="size(mark)" :idle="mark !== active" :aria-label="'Handwriting for selection ' + (i + 1)" @start="answerInList(mark)" @change="resetCheck(mark)" @tap="openCard(mark)" @click.stop/>
+                <InkPad v-if="handwriting" class="list-pad" :shape="padShape(mark.capture.text)" :strokes="mark.ink" v-bind="size(mark)" :idle="mark !== active" :aria-label="'Handwriting for selection ' + (i + 1)" @start="answerInList(mark)" @change="resetCheck(mark)" @end="checkSoon(mark)" @tap="openCard(mark)" @click.stop/>
                 <textarea v-else v-model="mark.answer" class="list-answer" :aria-label="'Type selection ' + (i + 1)" placeholder="Type your answer"
                   autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" :rows="words ? 1 : 2" @keydown.enter="words && $event.preventDefault()" @focus="answerInList(mark)"></textarea>
-                <!-- Kept to one line so that results never move the pads. -->
-                <p class="result" :class="{ right: isCorrect(mark), full: mark.revealed }" role="status">{{ coveredLabel(mark) }}</p>
-                <div v-if="handwriting" class="ink-actions">
-                  <button title="Undo stroke" aria-label="Undo" :disabled="!mark.ink.length" @click="undoInk(mark)"><ToolIcon name="undo"/></button>
-                  <button title="Clear writing" aria-label="Clear" :disabled="!mark.ink.length" @click="clearInk(mark)"><ToolIcon name="clear"/></button>
-                  <button class="choices" :title="'Handwriting OCR: ' + engineName(inkEngine)" aria-label="Choose handwriting OCR" aria-haspopup="true" :disabled="mark.check?.busy" @click="chooseInkOcr(mark, $event)"><ToolIcon name="scan"/></button>
-                  <button v-if="mark.known" disabled>Correct</button>
-                  <button v-else-if="!mark.check || mark.check.busy" class="primary" :disabled="!mark.ink.length || !mark.capture.text || !!mark.check" @click="checkInk(mark)">Check</button>
-                  <button v-else-if="!mark.revealed" class="primary" @click="mark.revealed = true">Show answer</button>
-                  <button v-else class="primary" @click="mark.known = true">I got it right</button>
-                </div>
+                <InkActions v-if="handwriting" :mark="mark" :label="coveredLabel(mark)" :correct="isCorrect(mark)" :engine="engineName(inkEngine)"
+                  @undo="undoInk(mark)" @clear="clearInk(mark)" @ocr="chooseInkOcr(mark, $event)" @check="checkInk(mark)"/>
+                <p v-else class="result" :class="{ right: isCorrect(mark) }" role="status">{{ coveredLabel(mark) }}</p>
               </div>
               <div v-else-if="mark === active" class="selection-details">
                 <img v-if="mark.capture.image" :src="mark.capture.image" :alt="'Screenshot of selection ' + (i + 1)">
@@ -1063,7 +1132,7 @@ function leaveApp() {
           <button :disabled="busy" @click="pick()">Choose a PDF</button>
           <p><small>Your file stays in this browser tab.</small></p>
         </section>
-        <div v-if="count" class="pages" :style="{ width: layout.width + 'px', height: layout.height + 'px' }">
+        <div v-if="count" class="pages" :style="{ width: layout.width + 'px', height: layout.height + 'px' }" @click="leaveBubble">
           <div v-for="n in nearPages" :key="current.id + ':' + n" class="sheet" :style="pageStyle(n)" :data-page="n">
             <PdfPage :pdf="pdf" :number="n" :longest="2600"/>
             <svg :class="{ locked: !drawing, fingers: fingersScroll }" :viewBox="'0 0 ' + sizes[n - 1].width + ' ' + sizes[n - 1].height" preserveAspectRatio="none"
@@ -1080,13 +1149,22 @@ function leaveApp() {
             </svg>
             <template v-if="covered">
               <div v-for="mark in coversOn(n)" :key="captures.indexOf(mark)" class="cover" :class="{ word: words, correct: isCorrect(mark), 'active-cover': mark === active }" :style="coverStyle(mark)">
-                <InkPad v-if="handwriting" class="page-pad" :strokes="mark.ink" v-bind="size(mark)" :aria-label="'Your handwriting for selection ' + (captures.indexOf(mark) + 1)" @start="answerOnPage(mark)" @change="resetCheck(mark)"/>
+                <button v-if="inBubble" class="open-bubble" :aria-label="'Write selection ' + (captures.indexOf(mark) + 1)" :aria-expanded="bubble?.mark === mark" @click="openBubble(mark)">
+                  <InkPad class="page-pad" :strokes="mark.ink" v-bind="size(mark)" aria-hidden="true"/>
+                </button>
+                <InkPad v-else-if="handwriting" class="page-pad" :strokes="mark.ink" v-bind="size(mark)" :aria-label="'Your handwriting for selection ' + (captures.indexOf(mark) + 1)" @start="answerOnPage(mark)" @change="resetCheck(mark)" @end="checkSoon(mark)"/>
                 <textarea v-else v-model="mark.answer" :aria-label="'Your text for selection ' + (captures.indexOf(mark) + 1)" :title="mark.capture.text ? '' : 'No text was found here to compare with'"
                   autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" :rows="words ? 1 : 2" @keydown.enter="words && $event.preventDefault()" @focus="answerOnPage(mark)"></textarea>
                 <span v-if="isCorrect(mark)" class="tick" role="img" aria-label="Correct">✓</span>
               </div>
             </template>
           </div>
+          <section v-if="bubble" :key="captures.indexOf(bubble.mark)" class="bubble" :class="{ below: !bubble.above }" :style="bubble.style" :aria-label="'Write selection ' + (captures.indexOf(bubble.mark) + 1)">
+            <InkPad class="bubble-pad" :shape="padShape(bubble.mark.capture.text)" :strokes="bubble.mark.ink" v-bind="size(bubble.mark)" aria-label="Your handwriting" @start="active = bubble.mark" @change="resetCheck(bubble.mark)" @end="checkSoon(bubble.mark)"/>
+            <InkActions :mark="bubble.mark" :label="coveredLabel(bubble.mark)" :correct="isCorrect(bubble.mark)" :engine="engineName(inkEngine)"
+              @undo="undoInk(bubble.mark)" @clear="clearInk(bubble.mark)" @ocr="chooseInkOcr(bubble.mark, $event)" @check="checkInk(bubble.mark)"/>
+            <button class="close" title="Close" aria-label="Close" @click="bubbleFor = null"><ToolIcon name="close"/></button>
+          </section>
         </div>
       </div>
 
@@ -1180,7 +1258,18 @@ button:disabled { cursor: default; opacity: .4; }
 .cover.active-cover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--colour) 40%, transparent); }
 .cover.correct { border-color: #12803c; box-shadow: 0 0 0 1px #12803c; }
 .cover.correct.active-cover { box-shadow: 0 0 0 3px #12803c66; }
-.page-pad { height: 100%; }
+/* Lines along the edge keep their full thickness. */
+.page-pad { height: 100%; overflow: visible; }
+.open-bubble { position: absolute; inset: 0; width: 100%; padding: 0; border: 0; background: none; }
+.open-bubble .page-pad { position: absolute; inset: 0; pointer-events: none; }
+.bubble { --right: #12803c; --button: #eef0f5; --button-edge: #cfd3de; position: absolute; display: grid; gap: .4rem; padding: .6rem; background: white; color: #1d2230; color-scheme: light; border: 2.5px solid var(--colour); border-radius: 1.2rem; box-shadow: 0 8px 28px #0006; transform: translateY(-100%); }
+.bubble.below { transform: none; }
+/* The tail is a turned square whose two outer sides carry the outline. */
+.bubble::after { content: ''; position: absolute; left: var(--tail); bottom: -.6rem; width: 1rem; height: 1rem; background: white; border: solid var(--colour); border-width: 0 2.5px 2.5px 0; transform: translateX(-50%) rotate(45deg); }
+.bubble.below::after { top: -.6rem; bottom: auto; border-width: 2.5px 0 0 2.5px; }
+.bubble-pad { border-radius: .7rem; background: #f4f6fb; }
+.bubble :deep(.result) { padding: 0 2.2rem 0 .3rem; }
+.bubble .close { position: absolute; right: .5rem; bottom: 3.45rem; display: grid; place-items: center; width: 2.2rem; height: 2rem; padding: 0; border: 0; background: none; color: #5b6170; }
 .tick { position: absolute; top: -.7rem; right: -.7rem; display: grid; place-items: center; width: 1.3rem; height: 1.3rem; border-radius: 50%; background: #12803c; color: white; font-size: .85rem; line-height: 1; pointer-events: none; }
 
 .captures { flex: none; width: 20rem; display: flex; flex-direction: column; min-height: 0; background: #1c1c20; border: 1px solid #303036; border-left: 0; border-radius: 0 .8rem 0 0; }
@@ -1204,16 +1293,12 @@ button:disabled { cursor: default; opacity: .4; }
 .selection-details { display: grid; gap: .5rem; padding: 0 .75rem .75rem; }
 .selection-details p { margin: 0; font-size: .9rem; }
 .selection-details .result { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.selection-details .result.full { white-space: pre-line; }
 .result.right { color: #6fd08c; }
 .captures img { max-width: 100%; max-height: 10rem; justify-self: start; background: white; }
 .captures textarea { width: 100%; padding: .4rem .5rem; font-size: 1rem; resize: none; color: inherit; background: #131316; border: 1px solid #44444d; border-radius: .35rem; }
-.list-pad { max-height: 14rem; border-radius: .35rem; background: white; }
-.captures footer button, .capture-actions button, .ink-actions button { min-height: 2.4rem; padding: .3rem .7rem; color: inherit; background: #34343b; border: 1px solid #4a4a54; border-radius: .4rem; }
+.list-pad { border-radius: .35rem; background: white; }
+.captures footer button, .capture-actions button { min-height: 2.4rem; padding: .3rem .7rem; color: inherit; background: #34343b; border: 1px solid #4a4a54; border-radius: .4rem; }
 .capture-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
-.ink-actions { display: grid; grid-template-columns: repeat(3, 2.3rem) minmax(0, 1fr); gap: .3rem; }
-.ink-actions button { display: grid; place-items: center; height: 2.6rem; padding: 0; white-space: nowrap; }
-.ink-actions .primary { padding: 0 .4rem; font-size: .85rem; line-height: 1.15; white-space: normal; background: #3d6fe0; border-color: #3d6fe0; color: white; }
 
 .toast { position: absolute; left: 50%; bottom: 1.25rem; z-index: 1; transform: translateX(-50%); display: flex; align-items: center; gap: .75rem; max-width: calc(100% - 2rem); padding: .7rem 1.1rem; background: #232328; border: 1px solid #44444d; border-radius: .7rem; box-shadow: 0 8px 24px #0008; }
 .toast p { margin: 0; }

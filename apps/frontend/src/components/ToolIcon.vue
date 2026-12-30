@@ -28,6 +28,9 @@ const icons = {
   add: 'M12 5v14M5 12h14',
   save: 'M5 4h11l3 3v13H5zM8 4v5h7V4M8 20v-6h8v6',
   scan: 'M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4M8 9.5h8M8 14.5h8M12 9.5v5',
+  sidebar: 'M4 5h16v14H4zM12 5v14M6.5 14l3-4',
+  bubble: 'M4 5h16v11h-8l-4 4v-4H4z',
+  close: 'M7 7l10 10M17 7 7 17',
   boxes: 'M3 7h8v4H3zM14 7h7v4h-7zM3 14h5v4H3zM11 14h10v4H11z',
   more: 'M5 12h.01M12 12h.01M19 12h.01',
 }
