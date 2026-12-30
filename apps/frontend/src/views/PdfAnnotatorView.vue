@@ -10,6 +10,7 @@ import PdfPage from '../components/PdfPage.vue'
 import ToolIcon from '../components/ToolIcon.vue'
 import { matches } from '../utils/answers'
 import { readInk } from '../utils/handwriting'
+import { padShape, padWidth } from '../utils/inkRows'
 import { removeSaved, saveAll, savedDocuments, savedFile } from '../utils/library'
 import { basic, bestForInk, engineName, engines, loadEngine } from '../utils/ocr'
 import { editPdf, insertPdfs } from '../utils/pdfEdit'
@@ -527,7 +528,7 @@ async function checkInk(mark, engine = inkEngine.value) {
   // Changing the ink replaces mark.check, which discards this result.
   const check = mark.check
   try {
-    const { text, correct } = await readInk(mark.ink, mark.capture.text, engine, (part, stage) => { check.status = `${stage}… ${Math.round(part * 100)}%` })
+    const { text, correct } = await readInk(mark.ink, padWidth(size(mark)), mark.capture.text, engine, (part, stage) => { check.status = `${stage}… ${Math.round(part * 100)}%` })
     if (mark.check !== check) return
     mark.known = correct
     check.status = correct ? '' : text ? `✗ Read as “${text}”` : 'Not readable. Write larger.'
@@ -845,7 +846,7 @@ function leaveApp() {
               </button>
               <button class="delete" title="Delete selection" :aria-label="'Delete selection ' + (i + 1)" @click.stop="deleteSelection(mark)"><ToolIcon name="clear"/></button>
               <div v-if="covered" class="selection-details">
-                <InkPad v-if="handwriting" class="list-pad" :strokes="mark.ink" v-bind="size(mark)" :idle="mark !== active" :aria-label="'Handwriting for selection ' + (i + 1)" @start="answerInList(mark)" @change="resetCheck(mark)" @tap="openCard(mark)" @click.stop/>
+                <InkPad v-if="handwriting" class="list-pad" :shape="padShape(mark.capture.text)" :strokes="mark.ink" v-bind="size(mark)" :idle="mark !== active" :aria-label="'Handwriting for selection ' + (i + 1)" @start="answerInList(mark)" @change="resetCheck(mark)" @tap="openCard(mark)" @click.stop/>
                 <textarea v-else v-model="mark.answer" class="list-answer" :aria-label="'Type selection ' + (i + 1)" placeholder="Type your answer"
                   autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" :rows="words ? 1 : 2" @keydown.enter="words && $event.preventDefault()" @focus="answerInList(mark)"></textarea>
                 <!-- Kept to one line so that results never move the pads. -->
@@ -1000,7 +1001,8 @@ button:disabled { cursor: default; opacity: .4; }
 .cover.active-cover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--colour) 40%, transparent); }
 .cover.correct { border-color: #12803c; box-shadow: 0 0 0 1px #12803c; }
 .cover.correct.active-cover { box-shadow: 0 0 0 3px #12803c66; }
-.page-pad { height: 100%; }
+/* Lines along the edge keep their full thickness. */
+.page-pad { height: 100%; overflow: visible; }
 .tick { position: absolute; top: -.7rem; right: -.7rem; display: grid; place-items: center; width: 1.3rem; height: 1.3rem; border-radius: 50%; background: #12803c; color: white; font-size: .85rem; line-height: 1; pointer-events: none; }
 
 .captures { flex: none; width: 20rem; display: flex; flex-direction: column; min-height: 0; background: #1c1c20; border: 1px solid #303036; border-left: 0; border-radius: 0 .8rem 0 0; }
@@ -1028,7 +1030,7 @@ button:disabled { cursor: default; opacity: .4; }
 .result.right { color: #6fd08c; }
 .captures img { max-width: 100%; max-height: 10rem; justify-self: start; background: white; }
 .captures textarea { width: 100%; padding: .4rem .5rem; font-size: 1rem; resize: none; color: inherit; background: #131316; border: 1px solid #44444d; border-radius: .35rem; }
-.list-pad { max-height: 14rem; border-radius: .35rem; background: white; }
+.list-pad { border-radius: .35rem; background: white; }
 .captures footer button, .capture-actions button, .ink-actions button { min-height: 2.4rem; padding: .3rem .7rem; color: inherit; background: #34343b; border: 1px solid #4a4a54; border-radius: .4rem; }
 .capture-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 .ink-actions { display: grid; grid-template-columns: repeat(3, 2.3rem) minmax(0, 1fr); gap: .3rem; }
