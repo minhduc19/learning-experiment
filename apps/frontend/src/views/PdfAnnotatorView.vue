@@ -8,9 +8,10 @@ import InkActions from '../components/InkActions.vue'
 import InkPad from '../components/InkPad.vue'
 import PdfLibrary from '../components/PdfLibrary.vue'
 import PdfPage from '../components/PdfPage.vue'
+import StepButtons from '../components/StepButtons.vue'
 import ToolIcon from '../components/ToolIcon.vue'
 import { matches } from '../utils/answers'
-import { bubbleSize, fitsAbove, placeBubble } from '../utils/bubble'
+import { bubbleSize, bubbleTail, fitsAbove, keepInView, placeBubble } from '../utils/bubble'
 import { readInk } from '../utils/handwriting'
 import { padShape, padWidth } from '../utils/inkRows'
 import { fingerprint, removeSaved, revisionOf, saveAll, savedDocuments, savedFile } from '../utils/library'
@@ -701,19 +702,65 @@ function chooseInkPlace(place) {
 }
 // The mark whose bubble is open, and whether the bubble goes above it.
 const bubbleFor = ref(null), bubbleAbove = ref(true)
+// How far the bubble was dragged from its own place, in PDF units so that zooming keeps it.
+const dragged = ref({ x: 0, y: 0 })
+// A long answer makes the bubble taller than planned.
+const bubbleBox = ref(null), bubbleHeight = ref(0)
+const bubbleObserver = new ResizeObserver(([{ target }]) => { bubbleHeight.value = target.offsetHeight })
+watch(bubbleBox, element => {
+  bubbleObserver.disconnect()
+  if (element) bubbleObserver.observe(element)
+}, { flush: 'post' })
 const bubble = computed(() => {
   const mark = bubbleFor.value
   if (!inBubble.value || !captures.value.includes(mark)) return null
-  const measures = bubbleMeasures(mark), place = placeBubble(placeOf(mark), measures, bubbleAbove.value, layout.value.width)
-  return { mark, above: place.above, style: { left: place.left + 'px', top: place.top + 'px', width: measures.width + 'px', '--tail': place.tail + 'px', '--colour': mark.colour } }
+  const planned = bubbleMeasures(mark), area = placeOf(mark), { scale, width } = layout.value
+  const measures = { width: planned.width, height: bubbleHeight.value || planned.height }
+  const place = placeBubble(area, measures, bubbleAbove.value, width)
+  const x = place.x + dragged.value.x * scale, y = place.y + dragged.value.y * scale
+  return { mark, place, x, y, ...measures, tail: bubbleTail(area, { x, y, ...measures }), style: { left: x + 'px', top: y + 'px', width: measures.width + 'px', '--colour': mark.colour } }
 })
 const bubbleMeasures = mark => bubbleSize(padShape(mark.capture.text), stageWidth.value)
 function openBubble(mark) {
   const pane = stage.value, area = placeOf(mark), measures = bubbleMeasures(mark)
-  bubbleAbove.value = fitsAbove(area, measures, { top: pane.scrollTop, height: pane.clientHeight })
+  // Opening the same one again leaves it where it was dragged.
+  if (bubbleFor.value !== mark) {
+    bubbleHeight.value = 0
+    dragged.value = { x: 0, y: 0 }
+    bubbleAbove.value = fitsAbove(area, measures, { top: pane.scrollTop, height: pane.clientHeight })
+  }
   active.value = bubbleFor.value = mark
-  const { left, above } = placeBubble(area, measures, bubbleAbove.value, layout.value.width)
-  showArea(mark, { x: left, width: measures.width, y: above ? area.y - measures.height : area.y, height: area.height + measures.height })
+  const { x, y, width, height } = bubble.value, top = Math.min(y, area.y), left = Math.min(x, area.x)
+  showArea(mark, { x: left, y: top, width: Math.max(x + width, area.x + area.width) - left, height: Math.max(y + height, area.y + area.height) - top })
+}
+function moveBubble(x, y) {
+  const pane = stage.value, { place, width, height } = bubble.value
+  const to = keepInView({ x, y }, { width, height }, { left: pane.scrollLeft, top: pane.scrollTop, width: pane.clientWidth, height: pane.clientHeight })
+  dragged.value = { x: (to.x - place.x) / layout.value.scale, y: (to.y - place.y) / layout.value.scale }
+}
+let grip = null
+function startDrag(event) {
+  // The handle is where a writing hand rests, so a touch while writing is not a drag.
+  if (grip || event.button !== 0 || (event.pointerType === 'touch' && writing.value)) return
+  event.currentTarget.setPointerCapture(event.pointerId)
+  grip = { id: event.pointerId, x: bubble.value.x - event.clientX, y: bubble.value.y - event.clientY }
+}
+function drag(event) {
+  if (grip?.id === event.pointerId && bubble.value) moveBubble(event.clientX + grip.x, event.clientY + grip.y)
+}
+function endDrag(event) { if (grip?.id === event.pointerId) grip = null }
+const nudges = { ArrowLeft: [-20, 0], ArrowRight: [20, 0], ArrowUp: [0, -20], ArrowDown: [0, 20] }
+function nudge(event) {
+  const by = nudges[event.key]
+  if (!by) return
+  event.preventDefault()
+  moveBubble(bubble.value.x + by[0], bubble.value.y + by[1])
+}
+// Moving between selections without the list.
+const activeNumber = computed(() => captures.value.indexOf(active.value) + 1)
+function step(by) {
+  const mark = captures.value[activeNumber.value ? activeNumber.value - 1 + by : 0]
+  if (mark) showSelection(mark)
 }
 // Tapping the page closes the bubble, but a palm lifted while writing does not.
 function leaveBubble(event) {
@@ -988,6 +1035,7 @@ function leaveApp() {
   html.classList.remove('annotator-open')
   viewportTag.content = viewportContent
   resizeObserver?.disconnect()
+  bubbleObserver.disconnect()
   removeEventListener('beforeunload', warnUnsaved)
   document.removeEventListener('visibilitychange', saveWhenHidden)
   for (const type of ['pointerdown', 'pointermove']) removeEventListener(type, noteTouch, { capture: true })
@@ -1159,14 +1207,22 @@ function leaveApp() {
               </div>
             </template>
           </div>
-          <section v-if="bubble" :key="captures.indexOf(bubble.mark)" class="bubble" :class="{ below: !bubble.above }" :style="bubble.style" :aria-label="'Write selection ' + (captures.indexOf(bubble.mark) + 1)">
+          <section v-if="bubble" :key="captures.indexOf(bubble.mark)" ref="bubbleBox" class="bubble" :style="bubble.style" :aria-label="'Write selection ' + (captures.indexOf(bubble.mark) + 1)">
             <InkPad class="bubble-pad" :shape="padShape(bubble.mark.capture.text)" :strokes="bubble.mark.ink" v-bind="size(bubble.mark)" aria-label="Your handwriting" @start="active = bubble.mark" @change="resetCheck(bubble.mark)" @end="checkSoon(bubble.mark)"/>
             <InkActions :mark="bubble.mark" :label="coveredLabel(bubble.mark)" :correct="isCorrect(bubble.mark)" :engine="engineName(inkEngine)"
               @undo="undoInk(bubble.mark)" @clear="clearInk(bubble.mark)" @ocr="chooseInkOcr(bubble.mark, $event)" @check="checkInk(bubble.mark)"/>
-            <button class="close" title="Close" aria-label="Close" @click="bubbleFor = null"><ToolIcon name="close"/></button>
+            <div class="bubble-tools">
+              <StepButtons :at="captures.indexOf(bubble.mark) + 1" :count="captures.length" @step="step"/>
+              <button title="Close" aria-label="Close" @click="bubbleFor = null"><ToolIcon name="close"/></button>
+            </div>
+            <button class="grip" title="Drag to move" aria-label="Move this bubble: drag, or use the arrow keys" @pointerdown="startDrag" @pointermove="drag" @pointerup="endDrag" @pointercancel="endDrag" @touchstart.prevent @keydown="nudge"><ToolIcon name="move"/></button>
           </section>
+          <!-- Drawn over the edge of the bubble, so that the two read as one shape. -->
+          <svg v-if="bubble?.tail" class="bubble-tail" aria-hidden="true"><polyline :points="bubble.tail.map(p => p.join(',')).join(' ')" :stroke="bubble.mark.colour"/></svg>
         </div>
       </div>
+
+      <StepButtons v-if="covered && !panelOpen && !bubble" class="floating-steps" :at="activeNumber" :count="captures.length" @step="step"/>
 
       <div v-if="error || notice || busy || (reading && !covered)" class="toast">
         <p v-if="error" role="alert">{{ error }} <button @click="error = ''">Dismiss</button></p>
@@ -1262,14 +1318,15 @@ button:disabled { cursor: default; opacity: .4; }
 .page-pad { height: 100%; overflow: visible; }
 .open-bubble { position: absolute; inset: 0; width: 100%; padding: 0; border: 0; background: none; }
 .open-bubble .page-pad { position: absolute; inset: 0; pointer-events: none; }
-.bubble { --right: #12803c; --button: #eef0f5; --button-edge: #cfd3de; position: absolute; display: grid; gap: .4rem; padding: .6rem; background: white; color: #1d2230; color-scheme: light; border: 2.5px solid var(--colour); border-radius: 1.2rem; box-shadow: 0 8px 28px #0006; transform: translateY(-100%); }
-.bubble.below { transform: none; }
-/* The tail is a turned square whose two outer sides carry the outline. */
-.bubble::after { content: ''; position: absolute; left: var(--tail); bottom: -.6rem; width: 1rem; height: 1rem; background: white; border: solid var(--colour); border-width: 0 2.5px 2.5px 0; transform: translateX(-50%) rotate(45deg); }
-.bubble.below::after { top: -.6rem; bottom: auto; border-width: 2.5px 0 0 2.5px; }
+.bubble { --right: #12803c; --button: #eef0f5; --button-edge: #cfd3de; position: absolute; display: grid; gap: .4rem; padding: .6rem; background: white; color: #1d2230; color-scheme: light; border: 2.5px solid var(--colour); border-radius: 1.2rem; box-shadow: 0 8px 28px #0006; }
+.bubble-tail { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; fill: white; stroke-width: 2.5; stroke-linejoin: round; }
 .bubble-pad { border-radius: .7rem; background: #f4f6fb; }
-.bubble :deep(.result) { padding: 0 2.2rem 0 .3rem; }
-.bubble .close { position: absolute; right: .5rem; bottom: 3.45rem; display: grid; place-items: center; width: 2.2rem; height: 2rem; padding: 0; border: 0; background: none; color: #5b6170; }
+.bubble :deep(.result) { padding: 0 10.6rem 0 .3rem; }
+.bubble :deep(.ink-actions) { margin-right: 2.5rem; }
+.bubble-tools { position: absolute; right: .4rem; bottom: 3.35rem; display: flex; align-items: center; color: #3c4252; }
+.bubble-tools > button, .grip { display: grid; place-items: center; width: 2.4rem; height: 2.2rem; padding: 0; border: 0; background: none; color: #5b6170; }
+.grip { position: absolute; right: .3rem; bottom: .45rem; width: 2.7rem; height: 2.9rem; cursor: grab; touch-action: none; }
+.grip:active { cursor: grabbing; color: #1d2230; }
 .tick { position: absolute; top: -.7rem; right: -.7rem; display: grid; place-items: center; width: 1.3rem; height: 1.3rem; border-radius: 50%; background: #12803c; color: white; font-size: .85rem; line-height: 1; pointer-events: none; }
 
 .captures { flex: none; width: 20rem; display: flex; flex-direction: column; min-height: 0; background: #1c1c20; border: 1px solid #303036; border-left: 0; border-radius: 0 .8rem 0 0; }
@@ -1300,6 +1357,7 @@ button:disabled { cursor: default; opacity: .4; }
 .captures footer button, .capture-actions button { min-height: 2.4rem; padding: .3rem .7rem; color: inherit; background: #34343b; border: 1px solid #4a4a54; border-radius: .4rem; }
 .capture-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 
+.floating-steps { position: absolute; left: 1.25rem; bottom: 1.25rem; z-index: 1; padding: .2rem .3rem; background: #232328; border: 1px solid #44444d; border-radius: .7rem; box-shadow: 0 8px 24px #0008; }
 .toast { position: absolute; left: 50%; bottom: 1.25rem; z-index: 1; transform: translateX(-50%); display: flex; align-items: center; gap: .75rem; max-width: calc(100% - 2rem); padding: .7rem 1.1rem; background: #232328; border: 1px solid #44444d; border-radius: .7rem; box-shadow: 0 8px 24px #0008; }
 .toast p { margin: 0; }
 .toast button { margin-left: .5rem; }
