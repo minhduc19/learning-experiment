@@ -10,7 +10,7 @@ import PdfPage from '../components/PdfPage.vue'
 import ToolIcon from '../components/ToolIcon.vue'
 import { matches } from '../utils/answers'
 import { readInk } from '../utils/handwriting'
-import { removeSaved, saveAll, savedDocuments, savedFile } from '../utils/library'
+import { fingerprint, removeSaved, revisionOf, saveAll, savedDocuments, savedFile } from '../utils/library'
 import { basic, bestForInk, engineName, engines, loadEngine } from '../utils/ocr'
 import { editPdf, insertPdfs } from '../utils/pdfEdit'
 import { embeddedText, screenshot } from '../utils/pdfRegion'
@@ -31,6 +31,7 @@ const colours = [['Red', '#d92d20'], ['Orange', '#e8730c'], ['Green', '#12803c']
 const colour = ref(colours[0][1])
 const marks = ref([]), redoStack = ref([]), stroke = ref(null)
 const busy = ref(false), error = ref(''), notice = ref('')
+const UNREAD = 'This area was not read. Draw it again.'
 let documentTask, disposed = false, pointer = null
 const captures = computed(() => marks.value.filter(m => m.capture))
 // Only one side bar is open at a time: 'library', 'selections' or none.
@@ -60,7 +61,7 @@ const shelf = new Map()
 function stash() {
   if (!current.value) return
   Object.assign(shelf.get(current.value.id), { marks: marks.value, found: found.value })
-  current.value.page = page.value
+  Object.assign(current.value, { page: page.value, covered: covered.value, answerMode: answerMode.value })
 }
 // Where chosen files go: after this page of the open PDF, or null to open them separately.
 let insertAfter = null
@@ -76,13 +77,27 @@ async function addFiles(event) {
   if (!files.length || busy.value) return
   if (insertAfter !== null && pdf.value) return insertFiles(files, insertAfter)
   for (const file of files) {
-    // crypto.randomUUID is unavailable on plain HTTP.
-    const id = Date.now().toString(36) + Math.random().toString(36).slice(2)
-    shelf.set(id, { bytes: new Uint8Array(await file.arrayBuffer()), marks: [], found: {} })
-    documents.value.push({ id, name: file.name, added: Date.now(), page: 1, dirty: true, stored: false })
+    const bytes = new Uint8Array(await file.arrayBuffer()), print = fingerprint(bytes), known = await openedBefore(file.name, print)
+    if (known) {
+      if (await openDocument(known)) notify('Opened with your earlier work')
+      continue
+    }
+    const id = newId()
+    shelf.set(id, { bytes, marks: [], found: {} })
+    documents.value.push({ id, name: file.name, print, added: Date.now(), page: 1, dirty: true, stored: false })
     const item = documents.value.at(-1)
     if (!await openDocument(item)) forget(item)
   }
+}
+// crypto.randomUUID is unavailable on plain HTTP.
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2)
+async function openedBefore(name, print) {
+  // PDFs saved by earlier versions of this tool have no fingerprint yet.
+  for (const item of documents.value.filter(item => !item.print && item.name === name)) {
+    const bytes = shelf.get(item.id).bytes || await savedFile(item.id).catch(() => null)
+    if (bytes) item.print = fingerprint(bytes)
+  }
+  return documents.value.find(item => item.print === print)
 }
 // Insert the pages of other PDFs, moving later annotations along with their pages.
 async function insertFiles(files, after) {
@@ -178,17 +193,21 @@ async function openDocument(item, again = false) {
     // Undo belongs to the PDF that was open before.
     undoInsert.value = null
     active.value = null
-    covered.value = false
+    covered.value = !!item.covered && captures.value.length > 0
+    answerMode.value = item.answerMode || answerMode.value
     if (!side.value && props.words) panelOpen.value = true
     name.value = item.name
     count.value = doc.numPages
     sizes.value = views
     pdf.value = doc
     // Saved files can be read again, so only the one on screen stays in memory.
-    if (before?.stored && !before.changed && before.id !== item.id && shelf.has(before.id)) shelf.get(before.id).bytes = null
+    if (before?.stored && !before.changed && !before.saving && before.id !== item.id && shelf.has(before.id)) shelf.get(before.id).bytes = null
     await nextTick()
     old?.destroy()
     goTo(Math.min(item.page, doc.numPages))
+    item.moved = true
+    // Rectangles that were still being read when the PDF was last closed.
+    if (!props.words) for (const mark of captures.value) if (mark.capture.status === UNREAD) readAgain(mark)
     return true
   } catch {
     next?.destroy()
@@ -198,6 +217,8 @@ async function openDocument(item, again = false) {
 }
 async function removeDocument(item) {
   if (busy.value || !confirm(`Remove “${item.name}” and its annotations?`)) return
+  // A save under way would bring it back.
+  await saving
   try { if (item.stored) await removeSaved(item.id) }
   catch { error.value = 'This PDF could not be removed.'; return }
   const wasOpen = current.value?.id === item.id
@@ -217,37 +238,85 @@ async function removeDocument(item) {
 
 // Saving. The signature changes with every edit but not with every point of a stroke.
 const unsaved = computed(() => documents.value.some(item => item.dirty))
-const signature = computed(() => marks.value.map(m => [m.page, m.order, m.points.length, m.colour, m.answer, m.ink?.length, m.known, m.capture?.text].join()).join('|'))
+const signature = computed(() => marks.value.map(m => [m.page, m.order, m.points.length, m.colour, m.answer, m.ink?.length, m.known, m.capture?.text, m.capture?.engine, !!m.capture?.image].join()).join('|'))
 watch([() => current.value?.id, signature], ([id], [before]) => { if (id && id === before) current.value.dirty = true })
 const plain = value => JSON.parse(JSON.stringify(value))
-async function save() {
-  stash()
-  busy.value = true
-  error.value = ''
-  const items = documents.value.filter(item => item.dirty || item.id === current.value?.id)
-  try {
-    const entries = items.map(item => {
-      const { bytes, marks, found } = shelf.get(item.id)
-      return {
-        bytes: item.stored && !item.changed ? null : bytes,
-        details: {
-          id: item.id, name: item.name, added: item.added, page: item.page, openedAt: item.id === current.value?.id ? Date.now() : 0,
-          tool: props.words ? 'words' : 'rectangles',
-          marks: plain(marks).map(mark => ({ ...mark, check: null })),
-          found: Object.fromEntries(Object.entries(plain(found)).filter(([, entry]) => !entry.busy)),
-        },
-      }
-    })
-    // Edits made while saving mark the PDF as unsaved again.
-    for (const item of items) item.dirty = false
-    await saveAll(entries)
-    for (const item of items) Object.assign(item, { stored: true, changed: false })
-    notify('Saved in this browser')
-  } catch (problem) {
-    for (const item of items) item.dirty = true
-    error.value = problem?.name === 'QuotaExceededError' ? 'Not saved: this browser has no room left for these PDFs.' : 'Not saved: this browser did not allow it. Private windows often block saving.'
-  } finally { busy.value = false }
+// Work under way is not kept: a saved mark must not wait for it for ever.
+function settledMark(mark) {
+  const { capture } = mark
+  if (capture && (capture.busy || /^(Reading|Loading|No text in the PDF here)/.test(capture.status))) {
+    Object.assign(capture, { busy: false, status: capture.text ? '' : UNREAD })
+  }
+  return { ...mark, check: null }
 }
+let saving = Promise.resolve()
+// Saves one at a time. Returns whether everything given was saved. `insist` replaces what another tab saved,
+// once the reader has been told about it.
+function store(choose, insist = false) {
+  return saving = saving.then(async () => {
+    stash()
+    const items = choose()
+    if (!items.length) return true
+    let conflicts = []
+    const before = items.map(({ dirty, changed }) => ({ dirty, changed }))
+    try {
+      const entries = items.map(item => {
+        const { bytes, marks, found } = shelf.get(item.id), revision = newId(), replace = insist && !!item.conflict
+        return {
+          bytes: item.stored && !item.changed && !replace ? null : bytes,
+          revision: item.revision ?? null, replace,
+          details: {
+            id: item.id, name: item.name, print: item.print, added: item.added, revision,
+            page: item.page, covered: item.covered, answerMode: item.answerMode,
+            openedAt: item.id === current.value?.id ? Date.now() : item.openedAt || 0,
+            tool: props.words ? 'words' : 'rectangles',
+            marks: plain(marks).map(settledMark),
+            found: Object.fromEntries(Object.entries(plain(found)).filter(([, entry]) => !entry.busy)),
+          },
+        }
+      })
+      // Edits made while saving mark the PDF as unsaved again.
+      for (const item of items) Object.assign(item, { dirty: false, changed: false, moved: false, saving: true })
+      conflicts = await saveAll(entries)
+      items.forEach((item, i) => {
+        if (conflicts.includes(item.id)) item.dirty ||= before[i].dirty, item.changed ||= before[i].changed, item.conflict = item.dirty
+        else Object.assign(item, { stored: true, conflict: false, revision: entries[i].details.revision, openedAt: entries[i].details.openedAt })
+      })
+      const lost = items.find(item => item.conflict && item.dirty)
+      if (lost) error.value = `“${lost.name}” was changed in another tab, so this version was not saved. Reload to see the other version, or press Save to replace it with this one.`
+      else paused = false
+      return !lost
+    } catch (problem) {
+      items.forEach((item, i) => { item.dirty ||= before[i].dirty; item.changed ||= before[i].changed })
+      // Do not repeat the same failure after every edit; Save tries again.
+      paused = true
+      error.value = problem?.name === 'QuotaExceededError' ? 'Not saved: this browser has no room left for these PDFs.' : 'Not saved: this browser did not allow it. Private windows often block saving.'
+      return false
+    } finally { for (const item of items) item.saving = false }
+  })
+}
+async function save() {
+  error.value = ''
+  if (await store(() => documents.value.filter(item => item.dirty || item.id === current.value?.id), true)) notify('Saved in this browser')
+}
+// Edits are saved by themselves once the pen, finger or mouse has rested for a moment.
+const REST = 1500
+let paused = false, saveTimer, lastTouch = 0
+const waiting = computed(() => documents.value.some(item => item.dirty && !item.conflict))
+const saveEdits = () => store(() => documents.value.filter(item => (item.dirty || item.moved) && !item.conflict))
+function noteTouch() { lastTouch = performance.now() }
+function scheduleSave() {
+  clearTimeout(saveTimer)
+  if (!waiting.value || paused || disposed) return
+  saveTimer = setTimeout(async () => {
+    if (!busy.value && performance.now() - lastTouch >= REST) await saveEdits()
+    scheduleSave()
+  }, REST)
+}
+watch([waiting, signature], scheduleSave)
+// The place in the PDF is saved when leaving, not after every scroll.
+watch([() => current.value?.id, page, covered, answerMode], ([id], [before]) => { if (id && id === before) current.value.moved = true })
+function saveWhenHidden() { if (document.visibilityState === 'hidden' && !paused) saveEdits() }
 let restoring
 async function restore() {
   busy.value = true
@@ -256,16 +325,24 @@ async function restore() {
   catch { /* Saving is unavailable; the tool still works. */ }
   busy.value = false
   if (disposed || !saved.length) return
-  for (const { marks, found, id, name, added, page } of saved) {
+  for (const details of saved) {
+    const { marks, found, id, name, print, added, page, covered, answerMode, openedAt } = details
     shelf.set(id, { bytes: null, marks, found })
-    documents.value.push({ id, name, added, page, dirty: false, stored: true })
+    documents.value.push({ id, name, print, added, page, covered, answerMode, openedAt, revision: revisionOf(details), dirty: false, stored: true })
   }
   const latest = saved.reduce((a, b) => b.openedAt > a.openedAt ? b : a)
   await openDocument(documents.value.find(item => item.id === latest.id))
 }
 const leaving = 'You have unsaved PDFs or annotations. Leave without saving?'
-onBeforeRouteLeave(() => !unsaved.value || confirm(leaving))
-function warnUnsaved(event) { if (unsaved.value) event.preventDefault() }
+onBeforeRouteLeave(async () => {
+  if (!paused) await saveEdits()
+  return !unsaved.value || confirm(leaving)
+})
+function warnUnsaved(event) {
+  if (!unsaved.value) return
+  if (!paused) saveEdits()
+  event.preventDefault()
+}
 
 // Words stored in the PDF are found by themselves. Reading a page image is slow, so it waits for the button.
 // Returns whether the page was read. `scan` is the OCR engine to use on the page image.
@@ -378,6 +455,13 @@ function box([[x,y],[a,b]]) {
   return { x: Math.min(x,a), y: Math.min(y,b), width: Math.abs(x-a), height: Math.abs(y-b) }
 }
 
+// Finish reading a rectangle that was interrupted, keeping any answer.
+function readAgain(mark) {
+  if (mark.capture.image) return readCapture(mark, basic)
+  const { answer, ink } = mark
+  capture(mark)
+  Object.assign(mark, { answer, ink })
+}
 // Screenshot the page under a rectangle and read the text it covers.
 async function capture(mark) {
   const area = box(mark.points), task = documentTask
@@ -391,7 +475,7 @@ async function capture(mark) {
   try {
     const pdfPage = await (await task.promise).getPage(mark.page)
     const [picture, text] = await Promise.all([screenshot(pdfPage, area), embeddedText(pdfPage, area)])
-    if (disposed || task !== documentTask) { result.status = 'This area was not read. Draw it again.'; return }
+    if (disposed || task !== documentTask) { result.status = UNREAD; return }
     result.image = picture.toDataURL()
     // Text typed while the area is being read is kept.
     if (result.text) { result.status = ''; return }
@@ -739,6 +823,8 @@ onMounted(() => {
   document.addEventListener('webkitfullscreenchange', readFullscreen)
   readFullscreen()
   addEventListener('beforeunload', warnUnsaved)
+  document.addEventListener('visibilitychange', saveWhenHidden)
+  for (const type of ['pointerdown', 'pointermove']) addEventListener(type, noteTouch, { capture: true, passive: true })
   restoring = restore()
 })
 function leaveApp() {
@@ -746,6 +832,9 @@ function leaveApp() {
   viewportTag.content = viewportContent
   resizeObserver?.disconnect()
   removeEventListener('beforeunload', warnUnsaved)
+  document.removeEventListener('visibilitychange', saveWhenHidden)
+  for (const type of ['pointerdown', 'pointermove']) removeEventListener(type, noteTouch, { capture: true })
+  clearTimeout(saveTimer)
   document.removeEventListener('fullscreenchange', readFullscreen)
   document.removeEventListener('webkitfullscreenchange', readFullscreen)
   if (fullscreen.value) toggleFullscreen()
@@ -762,7 +851,7 @@ function leaveApp() {
       <button :title="libraryOpen ? 'Hide PDFs and contents' : 'PDFs and contents'" aria-label="PDFs and contents" :aria-expanded="libraryOpen" aria-controls="library" @click="libraryOpen = !libraryOpen"><ToolIcon name="library"/></button>
       <fieldset :disabled="!count || busy">
         <button :title="panelOpen ? 'Hide list' : 'Show list'" :aria-label="(panelOpen ? 'Hide' : 'Show') + ' list (' + captures.length + ')'" :aria-expanded="panelOpen" aria-controls="selections" @click="panelOpen = !panelOpen"><ToolIcon name="list"/></button>
-        <button :title="unsaved ? 'Save all PDFs and annotations' : 'Everything is saved'" aria-label="Save all" @click="save"><ToolIcon name="save"/><em v-if="unsaved" title="Not saved yet"></em></button>
+        <button :title="unsaved ? 'Save now' : 'Everything is saved in this browser'" aria-label="Save all" @click="save"><ToolIcon name="save"/><em v-if="unsaved" title="Not saved yet"></em></button>
         <i></i>
         <button class="wide" title="Previous page" aria-label="Previous" :disabled="page === 1" @click="goTo(page-1)"><ToolIcon name="previous"/></button>
         <input class="page-number" type="text" inputmode="numeric" aria-label="Page" :value="page" @change="goToPage" @keydown.enter="$event.target.blur()">

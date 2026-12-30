@@ -30,9 +30,10 @@ const pages = computed(() => props.pdf ? props.sizes : [])
       <button :class="{ main: !pdf }" :disabled="busy" @click="$emit('add')">{{ pdf ? 'Open another' : 'Open PDF' }}</button>
     </header>
     <button v-if="pdf" class="insert main" :disabled="busy" @click="$emit('insert', page)"><ToolIcon name="add"/>Insert PDF after page {{ page }}</button>
+    <p v-if="documents.length" class="kept">Your work is saved automatically. Open the same PDF to continue.</p>
     <ul class="files">
       <li v-for="item in documents" :key="item.id" :class="{ current: item.id === current }">
-        <button class="file" :aria-current="item.id === current" :title="item.name" :disabled="busy" @click="$emit('open', item)">{{ item.name }}<small v-if="item.dirty"> · not saved</small></button>
+        <button class="file" :aria-current="item.id === current" :title="item.name" :disabled="busy" @click="$emit('open', item)">{{ item.name }}<small v-if="item.dirty"> · not saved yet</small></button>
         <button class="remove" :aria-label="'Remove ' + item.name" title="Remove" :disabled="busy" @click="$emit('remove', item)"><ToolIcon name="clear"/></button>
       </li>
     </ul>
@@ -68,6 +69,7 @@ h2 { margin: 0; font-size: 1rem; }
 button { cursor: pointer; color: inherit; background: none; border: 0; border-radius: .4rem; }
 button:disabled { cursor: default; opacity: .5; }
 header button { min-height: 2.4rem; padding: .3rem .7rem; background: #34343b; }
+.kept { margin: 0 .75rem .5rem; font-size: .8rem; color: #a9a9b2; }
 .insert { display: flex; align-items: center; justify-content: center; gap: .3rem; min-height: 2.6rem; margin: .2rem .75rem .6rem; }
 .main { background: #3d6fe0; color: white; }
 .gap { display: flex; align-items: center; justify-content: center; gap: .3rem; width: 100%; min-height: 2rem; color: #9dbcff; }
