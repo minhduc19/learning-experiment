@@ -845,7 +845,7 @@ function leaveApp() {
               </button>
               <button class="delete" title="Delete selection" :aria-label="'Delete selection ' + (i + 1)" @click.stop="deleteSelection(mark)"><ToolIcon name="clear"/></button>
               <div v-if="covered" class="selection-details">
-                <InkPad v-if="handwriting" class="list-pad" :strokes="mark.ink" v-bind="size(mark)" :idle="mark !== active" :aria-label="'Handwriting for selection ' + (i + 1)" @start="answerInList(mark)" @change="resetCheck(mark)" @tap="openCard(mark)" @click.stop/>
+                <InkPad v-if="handwriting" class="list-pad" roomy :strokes="mark.ink" v-bind="size(mark)" :idle="mark !== active" :aria-label="'Handwriting for selection ' + (i + 1)" @start="answerInList(mark)" @change="resetCheck(mark)" @tap="openCard(mark)" @click.stop/>
                 <textarea v-else v-model="mark.answer" class="list-answer" :aria-label="'Type selection ' + (i + 1)" placeholder="Type your answer"
                   autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" :rows="words ? 1 : 2" @keydown.enter="words && $event.preventDefault()" @focus="answerInList(mark)"></textarea>
                 <!-- Kept to one line so that results never move the pads. -->
@@ -1000,7 +1000,8 @@ button:disabled { cursor: default; opacity: .4; }
 .cover.active-cover { box-shadow: 0 0 0 3px color-mix(in srgb, var(--colour) 40%, transparent); }
 .cover.correct { border-color: #12803c; box-shadow: 0 0 0 1px #12803c; }
 .cover.correct.active-cover { box-shadow: 0 0 0 3px #12803c66; }
-.page-pad { height: 100%; }
+/* Lines along the edge keep their full thickness. */
+.page-pad { height: 100%; overflow: visible; }
 .tick { position: absolute; top: -.7rem; right: -.7rem; display: grid; place-items: center; width: 1.3rem; height: 1.3rem; border-radius: 50%; background: #12803c; color: white; font-size: .85rem; line-height: 1; pointer-events: none; }
 
 .captures { flex: none; width: 20rem; display: flex; flex-direction: column; min-height: 0; background: #1c1c20; border: 1px solid #303036; border-left: 0; border-radius: 0 .8rem 0 0; }

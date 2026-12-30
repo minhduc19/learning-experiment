@@ -3,9 +3,10 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import { isPalm, startWriting, stopWriting, writing } from '../utils/pen'
 
 // Pads given the same strokes and size show the same ink, whatever their size on screen.
+// `roomy` pads all have one shape, however flat the covered area is.
 const props = defineProps({ strokes: { type: Array, required: true }, width: Number, height: Number,
   // On a pad not in use yet, a tap only selects it, so it leaves no dot.
-  idle: Boolean })
+  idle: Boolean, roomy: Boolean })
 const emit = defineEmits(['start', 'change', 'tap'])
 const svg = ref(null)
 // The position is fixed when a stroke starts, so layout changes cannot bend it.
@@ -16,13 +17,20 @@ const isTap = event => press && event.timeStamp - press.time < 400 && Math.hypot
 // Leave writing room when the covered area is very narrow or very flat.
 const space = computed(() => {
   const width = Math.max(props.width, props.height * 2.5)
-  return { width, height: Math.max(props.height, width / 5) }
+  if (props.roomy) return { top: 0, width, height: width / 2.5 }
+  const height = Math.max(props.height, width / 5)
+  // Ink from a roomy pad can be taller than this one; show just enough more to fit it.
+  let first = Infinity, last = 0
+  for (const stroke of props.strokes) for (const [, y] of stroke) { first = Math.min(first, y); last = Math.max(last, y) }
+  if (last <= height) return { top: 0, width, height }
+  const top = Math.min(first, last - height)
+  return { top, width, height: last - top }
 })
 
 function point(event) {
   const { x, y } = new DOMPoint(event.clientX, event.clientY).matrixTransform(toPad)
-  const { width, height } = space.value
-  return [Math.max(0, Math.min(width, x)), Math.max(0, Math.min(height, y))]
+  const { top, width, height } = space.value
+  return [Math.max(0, Math.min(width, x)), Math.max(top, Math.min(top + height, y))]
 }
 function begin(event) {
   if (pointer !== null || event.button !== 0) return
@@ -59,7 +67,7 @@ onBeforeUnmount(() => { if (pointer !== null) stopWriting() })
 
 <template>
   <!-- Cancelling touches stops scrolling, and stops Scribble taking Apple Pencil strokes. -->
-  <svg ref="svg" class="ink" role="img" :viewBox="`0 0 ${space.width} ${space.height}`"
+  <svg ref="svg" class="ink" role="img" :viewBox="`0 ${space.top} ${space.width} ${space.height}`"
     @pointerdown="begin" @pointermove="move" @pointerup="finish" @pointercancel="finish" @touchstart.prevent @touchmove.prevent>
     <polyline v-for="(stroke, i) in strokes" :key="i" :points="stroke.map(p => p.join(',')).join(' ')"
       fill="none" stroke="#1f408c" :stroke-width="space.height * .05" stroke-linecap="round" stroke-linejoin="round"/>
