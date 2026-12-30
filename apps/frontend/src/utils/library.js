@@ -24,9 +24,9 @@ async function run(mode, work) {
   })
 }
 
-export async function savedDocuments(tool) {
+export async function savedDocuments(tool = null) {
   return (await run('readonly', documents => documents.getAll()))
-    .filter(saved => saved.tool === tool).sort((a, b) => a.added - b.added)
+    .filter(saved => !tool || saved.tool === tool).sort((a, b) => a.added - b.added)
 }
 export function savedFile(id) {
   return run('readonly', (documents, files) => files.get(id))
