@@ -21,10 +21,14 @@ export function makeBackup(entries, now = new Date()) {
 const list = value => Array.isArray(value) ? value : []
 const point = value => Array.isArray(value) && value.length >= 2 && value.every(Number.isFinite)
 const text = value => typeof value === 'string' ? value : ''
+const picture = value => /^data:image\/png[;,]/.test(value) ? value : ''
 function readMark(mark) {
   if (!mark || !Number.isInteger(mark.page) || mark.page < 1 || !list(mark.points).length || !mark.points.every(point)) return []
-  const capture = mark.capture && { ...mark.capture, text: text(mark.capture.text), status: text(mark.capture.status), image: /^data:image\/png[;,]/.test(mark.capture.image) ? mark.capture.image : '' }
-  return [{ ...mark, mode: text(mark.mode), colour: text(mark.colour), answer: text(mark.answer), ink: list(mark.ink).filter(stroke => Array.isArray(stroke) && stroke.every(point)), ...(capture && { capture }) }]
+  const capture = mark.capture && { ...mark.capture, text: text(mark.capture.text), status: text(mark.capture.status), image: picture(mark.capture.image) }
+  // Connected selections; see connect.js.
+  const parts = list(mark.parts).filter(part => list(part?.points).length === 2 && part.points.every(point)).map(part => ({ ...part, text: text(part.text), image: picture(part.image) }))
+  const { parts: _, ...rest } = mark
+  return [{ ...rest, ...(parts.length > 1 && { parts }), mode: text(mark.mode), colour: text(mark.colour), answer: text(mark.answer), ink: list(mark.ink).filter(stroke => Array.isArray(stroke) && stroke.every(point)), ...(capture && { capture }) }]
 }
 
 // Tells whether two versions hold the same work. The page shown last does not count.

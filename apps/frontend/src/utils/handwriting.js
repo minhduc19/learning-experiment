@@ -24,6 +24,9 @@ function draw(strokes, lineHeight, lines) {
   return canvas
 }
 
+// Gaps in handwriting are too uneven to count a missing or extra space as a mistake.
+const unspaced = text => text.replace(/\s+/g, '')
+
 // Returns the text read from the ink and whether any reading matches what is expected.
 // `width` is the width of the pad it was written on. Stops early once `wanted` says the ink has changed.
 export async function readInk(strokes, width, expected, engineId, onProgress, wanted = () => true) {
@@ -40,7 +43,7 @@ export async function readInk(strokes, width, expected, engineId, onProgress, wa
     const reading = await engine.ink(image, { lines, words }, layout)
     // Gaps between hand-printed letters are not word breaks.
     const text = oneWord ? reading.text.replace(/\s+/g, '') : reading.text
-    if (matches(text, expected)) return { text, correct: true }
+    if (matches(unspaced(text), unspaced(expected))) return { text, correct: true }
     if (text && reading.confidence > best.confidence) best = { text, confidence: reading.confidence, correct: false }
   }
   return best
