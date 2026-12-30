@@ -27,11 +27,11 @@ function draw(strokes, lineHeight, lines) {
 export async function readInk(strokes, expected, engineId, onProgress) {
   const engine = await loadEngine(engineId)
   await engine.prepare(onProgress)
-  const lines = expected.trim().split('\n').length, oneWord = !/\s/.test(expected.trim())
+  const words = expected.trim().split('\n').map(line => line.trim().split(/\s+/).length), lines = words.length, oneWord = lines === 1 && words[0] === 1
   let best = { text: '', confidence: -1 }
   for (const [layout, height] of engine.inkSizes) {
     const image = draw(strokes, height, lines)
-    const reading = await engine.ink(image, lines, layout)
+    const reading = await engine.ink(image, { lines, words }, layout)
     // Gaps between hand-printed letters are not word breaks.
     const text = oneWord ? reading.text.replace(/\s+/g, '') : reading.text
     if (matches(text, expected)) return { text, correct: true }
