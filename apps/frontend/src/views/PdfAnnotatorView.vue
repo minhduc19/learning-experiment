@@ -74,14 +74,19 @@ function pick(after = null) {
   insertAfter = after
   input.value.click()
 }
+const isZip = file => /\.zip$/i.test(file.name) || /zip/.test(file.type)
 async function addFiles(event) {
   const files = [...event.target.files]
   event.target.value = ''
   // The saved library may still be loading.
   await restoring
   if (!files.length || busy.value) return
-  if (insertAfter !== null && pdf.value) return insertFiles(files, insertAfter)
+  if (insertAfter !== null && pdf.value) {
+    if (files.some(isZip)) { error.value = 'Only PDFs can be inserted. Use Open to continue from a ZIP file.'; return }
+    return insertFiles(files, insertAfter)
+  }
   for (const file of files) {
+    if (isZip(file)) { await restoreBackup(file); continue }
     const bytes = new Uint8Array(await file.arrayBuffer()), print = fingerprint(bytes), known = await openedBefore(file.name, print)
     if (known) {
       if (await openDocument(known)) notify('Opened with your earlier work')
@@ -343,7 +348,8 @@ const backupDue = computed(() => {
   return changed.length > 0 && Date.now() - (lastBackup.value || Math.min(...changed.map(item => item.added))) > 3 * DAY
 })
 const dateOf = time => new Date(time).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
-async function backUp() {
+// Downloads a ZIP file with every PDF, or only the given one, and the annotations.
+async function backUp(only = null) {
   if (busy.value) return
   busy.value = true
   error.value = ''
@@ -352,10 +358,15 @@ async function backUp() {
     const started = Date.now(), open = new Map(documents.value.map(item => [item.id, item])), entries = []
     const saved = await savedDocuments().catch(() => [])
     // Work that could not be saved in the browser is taken from the screen.
-    const unstored = documents.value.filter(item => item.dirty)
-    for (const details of saved) if (!open.get(details.id)?.dirty) entries.push({ details, bytes: await savedFile(details.id) })
+    const unstored = documents.value.filter(item => item.dirty && (!only || item.id === only.id))
+    for (const details of saved) if ((!only || details.id === only.id) && !open.get(details.id)?.dirty) entries.push({ details, bytes: await savedFile(details.id) })
     stash()
     for (const item of unstored) entries.push({ details: detailsOf(item, item.revision || newId()), bytes: shelf.get(item.id).bytes || await savedFile(item.id) })
+    if (only) {
+      saveFile(makeBackup(entries), only.name.replace(/\.pdf$/i, '') + '-with-annotations.zip')
+      notify('PDF and annotations downloaded')
+      return
+    }
     const now = new Date(), day = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(part => String(part).padStart(2, '0')).join('-')
     saveFile(makeBackup(entries, now), `pdf-annotator-backup-${day}.zip`)
     lastBackup.value = started
@@ -366,18 +377,21 @@ async function backUp() {
     error.value = `The backup could not be made. (${problem?.message || problem})`
   } finally { busy.value = false }
 }
-async function restoreBackup(event) {
+async function chooseBackup(event) {
   const [file] = event.target.files
   event.target.value = ''
   await restoring
-  if (!file || busy.value) return
+  if (file) await restoreBackup(file)
+}
+async function restoreBackup(file) {
+  if (busy.value) return
   busy.value = true
   error.value = ''
   let open = null
   try {
     await saveEdits()
     if (unsaved.value) { error.value ||= 'Your current work is not saved yet. Save it before restoring a backup.'; return }
-    const backup = await readBackup(file), here = await savedDocuments(), entries = []
+    const backup = await readBackup(file), here = await savedDocuments(), entries = [], tool = props.words ? 'words' : 'rectangles'
     let same = 0, kept = 0
     for (const { details, bytes } of backup) {
       const mine = here.find(other => other.tool === details.tool && (other.id === details.id || (details.print && other.print === details.print)))
@@ -390,7 +404,7 @@ async function restoreBackup(event) {
     }
     // Restores everything or nothing.
     if (entries.length) await saveAll(entries)
-    const mine = entries.map(entry => entry.details).filter(details => details.tool === (props.words ? 'words' : 'rectangles'))
+    const mine = entries.map(entry => entry.details).filter(details => details.tool === tool)
     const wasOpen = current.value?.id
     for (const details of mine) {
       if (details.id === wasOpen) current.value = null
@@ -399,6 +413,11 @@ async function restoreBackup(event) {
       addSaved(details)
     }
     if (!current.value && mine.length) open = wasOpen || mine.reduce((a, b) => b.openedAt > a.openedAt ? b : a).id
+    // A file with one PDF is meant to be opened.
+    if (backup.length === 1 && backup[0].details.tool === tool) {
+      const { id, print } = backup[0].details
+      open = documents.value.find(item => item.id === id || (print && item.print === print))?.id
+    }
     const other = entries.length - mine.length
     notify([`${entries.length} ${entries.length === 1 ? 'PDF' : 'PDFs'} restored` + (other ? ` (${other} in ${props.words ? 'version 1' : 'version 2'})` : ''), same && `${same} already up to date`, kept && `${kept} left as before`].filter(Boolean).join(', '))
     if (mine.length) libraryOpen.value = true
@@ -1050,8 +1069,8 @@ function leaveApp() {
   <main ref="root" class="annotator" :class="{ still: still || writing, 'apple-fullscreen': apple && fullscreen }"
     @gesturestart.prevent @focusout="settle" @keydown.esc="menu ? menu = null : bubbleFor = null">
     <h1 class="hidden">PDF annotator<template v-if="words"> 2</template></h1>
-    <input ref="input" hidden type="file" accept=".pdf,application/pdf" multiple @change="addFiles">
-    <input ref="backupInput" hidden type="file" accept=".zip,application/zip" aria-label="Backup file" @change="restoreBackup">
+    <input ref="input" hidden type="file" accept=".pdf,.zip,application/pdf,application/zip" multiple @change="addFiles">
+    <input ref="backupInput" hidden type="file" accept=".zip,application/zip" aria-label="Backup file" @change="chooseBackup">
 
     <div class="toolbar" role="toolbar" aria-label="PDF tools">
       <button :title="libraryOpen ? 'Hide PDFs and contents' : 'PDFs and contents'" aria-label="PDFs and contents" :aria-expanded="libraryOpen" aria-controls="library" @click="libraryOpen = !libraryOpen"><ToolIcon name="library"/></button>
@@ -1124,6 +1143,7 @@ function leaveApp() {
       <nav v-else class="menu" :style="menu.style" aria-label="More">
         <strong v-if="name">{{ name }}</strong>
         <button v-if="count" :disabled="busy" @click="menu = null; download()"><ToolIcon name="download"/>Download annotated PDF</button>
+        <button v-if="count" class="backup" :disabled="busy" @click="menu = null; backUp(current)"><ToolIcon name="download"/><span>Download PDF + annotations<small>ZIP file; open it here to continue</small></span></button>
         <button v-if="documents.length" class="backup" :disabled="busy" @click="menu = null; backUp()"><ToolIcon name="save"/><span>Back up everything<small :class="{ due: backupDue }">{{ lastBackup ? 'Last backup: ' + dateOf(lastBackup) : 'No backup yet' }}</small></span></button>
         <button :disabled="busy" @click="menu = null; backupInput.click()"><ToolIcon name="undo"/>Restore a backup</button>
         <RouterLink v-if="words" to="/ideas/pdf-annotator">Draw rectangles instead</RouterLink>
