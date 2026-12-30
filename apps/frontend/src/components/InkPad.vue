@@ -8,7 +8,7 @@ import { isPalm, startWriting, stopWriting, writing } from '../utils/pen'
 const props = defineProps({ strokes: { type: Array, required: true }, width: Number, height: Number,
   // On a pad not in use yet, a tap only selects it, so it leaves no dot.
   idle: Boolean, shape: Number })
-const emit = defineEmits(['start', 'change', 'tap'])
+const emit = defineEmits(['start', 'change', 'end', 'tap'])
 const svg = ref(null)
 // The position is fixed when a stroke starts, so layout changes cannot bend it.
 let pointer = null, toPad = null
@@ -59,9 +59,9 @@ function finish(event) {
   if (pointer !== event.pointerId) return
   pointer = null
   stopWriting(event)
-  if (drawn) return
-  if (event.type === 'pointerup' && isTap(event)) { props.strokes.pop(); emit('tap') }
-  else emit('change')
+  if (!drawn && event.type === 'pointerup' && isTap(event)) { props.strokes.pop(); return emit('tap') }
+  if (!drawn) emit('change')
+  emit('end')
 }
 onBeforeUnmount(() => { if (pointer !== null) stopWriting() })
 </script>
