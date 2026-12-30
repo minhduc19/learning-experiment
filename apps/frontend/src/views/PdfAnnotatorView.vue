@@ -175,6 +175,8 @@ async function openDocument(item, again = false) {
     marks.value = entry.marks
     found.value = entry.found
     redoStack.value = []
+    // Undo belongs to the PDF that was open before.
+    undoInsert.value = null
     active.value = null
     covered.value = false
     if (!side.value && props.words) panelOpen.value = true
@@ -312,6 +314,7 @@ async function readPage(number, engine) {
   if (!await findWords(number, engine) || item !== current.value) return
   marks.value = marks.value.filter(m => !m.capture || m.page !== number)
   redoStack.value = []
+  undoInsert.value = null
 }
 function chooseTool(tool) {
   mode.value = tool
@@ -320,6 +323,8 @@ function chooseTool(tool) {
 function toggleWord(number, { text, box: { x, y, width, height } }, order) {
   const mark = selectedWords.value.get(number + ':' + order)
   redoStack.value = []
+  // Undoing a deletion now could select the same word twice.
+  undoInsert.value = null
   if (mark) {
     marks.value = marks.value.filter(m => m !== mark)
     return
@@ -388,14 +393,37 @@ async function capture(mark) {
     const [picture, text] = await Promise.all([screenshot(pdfPage, area), embeddedText(pdfPage, area)])
     if (disposed || task !== documentTask) { result.status = 'This area was not read. Draw it again.'; return }
     result.image = picture.toDataURL()
+    // Text typed while the area is being read is kept.
+    if (result.text) { result.status = ''; return }
     result.text = text
     if (!text) {
       result.status = 'No text in the PDF here. Reading the image…'
-      result.text = await (await loadEngine(basic)).text(picture)
+      const read = await (await loadEngine(basic)).text(picture)
       result.engine = basic
+      if (result.text) { result.status = ''; return }
+      result.text = read
     }
     result.status = text ? '' : result.text ? 'Read from the image. Check it for mistakes.' : 'No text found in this area.'
   } catch { result.status = 'This area could not be read.' }
+}
+function editText({ capture }) {
+  capture.copied = false
+  // The status describes what was read, not what was typed.
+  if (!capture.busy) capture.status = ''
+}
+function deleteSelection(mark) {
+  const index = marks.value.indexOf(mark)
+  if (index < 0) return
+  marks.value.splice(index, 1)
+  redoStack.value = []
+  if (active.value === mark) active.value = null
+  // Nothing is left to cover, and Show is disabled without selections.
+  if (!captures.value.length) covered.value = false
+  notify('Selection deleted', () => {
+    marks.value.splice(index, 0, mark)
+    redoStack.value = []
+    active.value = mark
+  })
 }
 function chooseCaptureOcr(mark, event) {
   openMenu('ocr', event, { title: 'Read this picture again with', used: mark.capture.engine, choose: id => readCapture(mark, id) })
@@ -815,6 +843,7 @@ function leaveApp() {
                 <small>{{ i + 1 }} · Page {{ mark.page }}</small>
                 <span v-if="!covered">{{ mark.capture.text || mark.capture.status || 'No text' }}</span>
               </button>
+              <button class="delete" title="Delete selection" :aria-label="'Delete selection ' + (i + 1)" @click.stop="deleteSelection(mark)"><ToolIcon name="clear"/></button>
               <div v-if="covered" class="selection-details">
                 <InkPad v-if="handwriting" class="list-pad" :strokes="mark.ink" v-bind="size(mark)" :idle="mark !== active" :aria-label="'Handwriting for selection ' + (i + 1)" @start="answerInList(mark)" @change="resetCheck(mark)" @tap="openCard(mark)" @click.stop/>
                 <textarea v-else v-model="mark.answer" class="list-answer" :aria-label="'Type selection ' + (i + 1)" placeholder="Type your answer"
@@ -834,7 +863,7 @@ function leaveApp() {
               <div v-else-if="mark === active" class="selection-details">
                 <img v-if="mark.capture.image" :src="mark.capture.image" :alt="'Screenshot of selection ' + (i + 1)">
                 <p v-if="mark.capture.text && mark.capture.status" role="status">{{ mark.capture.status }}</p>
-                <textarea v-if="mark.capture.text" v-model="mark.capture.text" :aria-label="'Text in selection ' + (i + 1)" rows="3" @input="mark.capture.copied = false"></textarea>
+                <textarea v-model="mark.capture.text" :aria-label="'Text in selection ' + (i + 1)" placeholder="Type the text here" rows="3" @input="editText(mark)"></textarea>
                 <div class="capture-actions">
                   <button v-if="mark.capture.text" @click="copyText($event, mark.capture)">{{ mark.capture.copied ? 'Copied' : 'Copy text' }}</button>
                   <button v-if="mark.capture.image && (mark.capture.engine || !mark.capture.text)" aria-label="Read this picture again" :disabled="mark.capture.busy" @click="chooseCaptureOcr(mark, $event)">Read again…</button>
@@ -981,12 +1010,15 @@ button:disabled { cursor: default; opacity: .4; }
 .captures footer { display: grid; gap: .4rem; padding: .7rem 1rem; font-size: .85rem; color: #a9a9b4; border-top: 1px solid #303036; }
 .captures ol { list-style: none; margin: 0; padding: 0; display: grid; gap: .6rem; }
 .captures li { background: #26262b; border: 1px solid #36363d; border-left: 5px solid; border-radius: .5rem; overflow: hidden; }
-.captures li { cursor: pointer; }
+.captures li { position: relative; cursor: pointer; }
 /* Safari ignores taps on disabled buttons; let the card take them. */
 .cards button:disabled { pointer-events: none; }
 .captures li.active { box-shadow: 0 0 0 2px #7ea6ff; }
 .captures .selection { display: block; width: 100%; padding: .5rem .75rem; border: 0; background: none; color: inherit; text-align: left; }
-.captures .selection:focus-visible { outline-offset: -3px; }
+.captures .selection { padding-right: 3.2rem; }
+.captures .delete { position: absolute; top: 0; right: 0; display: grid; place-items: center; width: 2.75rem; height: 2.75rem; padding: 0; border: 0; background: none; color: #a9a9b4; }
+.captures .delete:hover { color: #ff8f85; }
+.captures .selection:focus-visible, .captures .delete:focus-visible { outline-offset: -3px; }
 .selection small { display: block; color: #a9a9b4; }
 .selection span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
 .selection-details { display: grid; gap: .5rem; padding: 0 .75rem .75rem; }
