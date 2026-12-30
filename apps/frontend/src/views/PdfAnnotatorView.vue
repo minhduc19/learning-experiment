@@ -11,7 +11,7 @@ import ToolIcon from '../components/ToolIcon.vue'
 import { matches } from '../utils/answers'
 import { readInk } from '../utils/handwriting'
 import { removeSaved, saveAll, savedDocuments, savedFile } from '../utils/library'
-import { basic, engineName, engines, loadEngine } from '../utils/ocr'
+import { basic, bestForInk, engineName, engines, loadEngine } from '../utils/ocr'
 import { editPdf, insertPdfs } from '../utils/pdfEdit'
 import { embeddedText, screenshot } from '../utils/pdfRegion'
 import { embeddedWords, scannedWords } from '../utils/pdfWords'
@@ -424,10 +424,17 @@ async function showSelection(mark) {
   if (covered.value) stage.value.querySelector('.active-cover textarea')?.focus({ preventScroll: true })
 }
 // Answering in the list brings the matching box on the page into view, and the reverse.
+let follow = false
 function answerInList(mark) {
   active.value = mark
+  follow = true
   // Handwriting moves nothing here; the PDF follows once the pen rests.
   if (!handwriting.value) showMark(mark)
+}
+// Tapping anywhere in a card shows its place in the PDF.
+function openCard(mark) {
+  active.value = mark
+  showMark(mark)
 }
 // Scroll the PDF to a mark. Its page may not be drawn yet, so work from the layout.
 function showMark(mark) {
@@ -447,7 +454,9 @@ async function answerOnPage(mark) {
   reveal(panel.value, panel.value?.querySelector('li.active'))
 }
 watch(writing, now => {
-  if (!now && covered.value && handwriting.value && active.value && active.value.page !== page.value) showMark(active.value)
+  if (now) return
+  if (follow && covered.value && handwriting.value && active.value) showMark(active.value)
+  follow = false
 })
 // Scroll one pane only; scrollIntoView could move the whole site.
 function reveal(pane, target) {
@@ -463,18 +472,30 @@ function chooseAnswerMode(choice) {
   if (choice !== 'Handwrite') return
   // Handwriting is checked from the list.
   panelOpen.value = true
-  loadEngine(basic).then(engine => engine.prepare())
+  prepareInk()
 }
+// The engine for handwriting, remembered in this browser.
+const INK_ENGINE = 'pdf-annotator-handwriting-ocr'
+let remembered
+try { remembered = localStorage.getItem(INK_ENGINE) } catch { /* Storage can be blocked. */ }
+const inkEngine = ref(engineName(remembered) ? remembered : bestForInk)
+// Load early so the first check is quick. A failure is reported when checking.
+function prepareInk() { loadEngine(inkEngine.value).then(engine => engine.prepare()).catch(() => {}) }
 function resetCheck(mark) {
   mark.check = null
   mark.revealed = false
   mark.known = false
 }
 function chooseInkOcr(mark, event) {
-  openMenu('ocr', event, { title: 'Check this writing again with', used: mark.check.engine, choose: id => checkInk(mark, id) })
+  openMenu('ocr', event, { title: 'Read handwriting with', used: inkEngine.value, note: 'selected', choose: id => {
+    inkEngine.value = id
+    try { localStorage.setItem(INK_ENGINE, id) } catch { /* Used until the page closes. */ }
+    if (mark.ink.length && mark.capture.text && !mark.known) checkInk(mark)
+    else prepareInk()
+  } })
 }
-async function checkInk(mark, engine = basic) {
-  mark.check = { status: engine === basic ? 'Reading…' : `Reading with ${engineName(engine)}…`, busy: true, engine }
+async function checkInk(mark, engine = inkEngine.value) {
+  mark.check = { status: `Reading with ${engineName(engine)}…`, busy: true }
   // Changing the ink replaces mark.check, which discards this result.
   const check = mark.check
   try {
@@ -484,6 +505,10 @@ async function checkInk(mark, engine = basic) {
     check.status = correct ? '' : text ? `✗ Read as “${text}”` : 'Not readable. Write larger.'
   } catch (problem) {
     console.error(problem)
+    if (engine !== basic && mark.check === check) {
+      error.value = `${engineName(engine)} could not start, so Basic was used. (${problem?.message || problem})`
+      return checkInk(mark, basic)
+    }
     check.status = 'Check failed. Try again.'
   }
   check.busy = false
@@ -765,7 +790,7 @@ function leaveApp() {
       <div v-else-if="menu.name === 'ocr'" class="menu engines" :style="menu.style" role="group" :aria-label="menu.title">
         <strong>{{ menu.title }}</strong>
         <button v-for="engine in engines" :key="engine.id" :aria-pressed="menu.used === engine.id" @click="menu.choose(engine.id); menu = null">
-          <span>{{ engine.name }}<em v-if="menu.used === engine.id"> · used last</em><small>{{ engine.detail }}</small></span>
+          <span>{{ engine.name }}<em v-if="menu.used === engine.id"> · {{ menu.note || 'used last' }}</em><small>{{ engine.detail }}</small></span>
         </button>
       </div>
       <nav v-else class="menu" :style="menu.style" aria-label="More">
@@ -785,13 +810,13 @@ function leaveApp() {
         <div ref="panel" class="cards">
           <p v-if="!captures.length">{{ words ? 'Tap a word on the page to select it. Tap it again to deselect it.' : 'Draw a rectangle on the page to add it here.' }}</p>
           <ol>
-            <li v-for="(mark, i) in captures" :key="i" :class="{ active: mark === active }" :style="{ borderLeftColor: mark.colour }">
-              <button class="selection" :aria-current="mark === active" title="Go to this rectangle" @click="showSelection(mark)">
+            <li v-for="(mark, i) in captures" :key="i" :class="{ active: mark === active }" :style="{ borderLeftColor: mark.colour }" @click="openCard(mark)">
+              <button class="selection" :aria-current="mark === active" title="Go to this rectangle" @click.stop="showSelection(mark)">
                 <small>{{ i + 1 }} · Page {{ mark.page }}</small>
                 <span v-if="!covered">{{ mark.capture.text || mark.capture.status || 'No text' }}</span>
               </button>
               <div v-if="covered" class="selection-details">
-                <InkPad v-if="handwriting" class="list-pad" :strokes="mark.ink" v-bind="size(mark)" :aria-label="'Handwriting for selection ' + (i + 1)" @start="answerInList(mark)" @change="resetCheck(mark)"/>
+                <InkPad v-if="handwriting" class="list-pad" :strokes="mark.ink" v-bind="size(mark)" :idle="mark !== active" :aria-label="'Handwriting for selection ' + (i + 1)" @start="answerInList(mark)" @change="resetCheck(mark)" @tap="openCard(mark)" @click.stop/>
                 <textarea v-else v-model="mark.answer" class="list-answer" :aria-label="'Type selection ' + (i + 1)" placeholder="Type your answer"
                   autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" :rows="words ? 1 : 2" @keydown.enter="words && $event.preventDefault()" @focus="answerInList(mark)"></textarea>
                 <!-- Kept to one line so that results never move the pads. -->
@@ -799,7 +824,7 @@ function leaveApp() {
                 <div v-if="handwriting" class="ink-actions">
                   <button title="Undo stroke" aria-label="Undo" :disabled="!mark.ink.length" @click="undoInk(mark)"><ToolIcon name="undo"/></button>
                   <button title="Clear writing" aria-label="Clear" :disabled="!mark.ink.length" @click="clearInk(mark)"><ToolIcon name="clear"/></button>
-                  <button class="choices" title="Check again: choose how" aria-label="Check again with another OCR" :disabled="!mark.check || mark.check.busy || mark.known" @click="chooseInkOcr(mark, $event)"><ToolIcon name="scan"/></button>
+                  <button class="choices" :title="'Handwriting OCR: ' + engineName(inkEngine)" aria-label="Choose handwriting OCR" aria-haspopup="true" :disabled="mark.check?.busy" @click="chooseInkOcr(mark, $event)"><ToolIcon name="scan"/></button>
                   <button v-if="mark.known" disabled>Correct</button>
                   <button v-else-if="!mark.check || mark.check.busy" class="primary" :disabled="!mark.ink.length || !mark.capture.text || !!mark.check" @click="checkInk(mark)">Check</button>
                   <button v-else-if="!mark.revealed" class="primary" @click="mark.revealed = true">Show answer</button>
@@ -956,6 +981,9 @@ button:disabled { cursor: default; opacity: .4; }
 .captures footer { display: grid; gap: .4rem; padding: .7rem 1rem; font-size: .85rem; color: #a9a9b4; border-top: 1px solid #303036; }
 .captures ol { list-style: none; margin: 0; padding: 0; display: grid; gap: .6rem; }
 .captures li { background: #26262b; border: 1px solid #36363d; border-left: 5px solid; border-radius: .5rem; overflow: hidden; }
+.captures li { cursor: pointer; }
+/* Safari ignores taps on disabled buttons; let the card take them. */
+.cards button:disabled { pointer-events: none; }
 .captures li.active { box-shadow: 0 0 0 2px #7ea6ff; }
 .captures .selection { display: block; width: 100%; padding: .5rem .75rem; border: 0; background: none; color: inherit; text-align: left; }
 .captures .selection:focus-visible { outline-offset: -3px; }
