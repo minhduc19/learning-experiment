@@ -48,7 +48,7 @@ export async function text(image, onProgress) {
 // Options given here apply to this image only, so page scans keep their own layout mode.
 // The same ink can read differently at different sizes, so several are tried.
 export const inkSizes = [[7, 64], [8, 100], [7, 32], [8, 48]]
-export async function ink(image, lines, layout) {
+export async function ink(image, { lines }, layout) {
   const { text, confidence } = await run(image, { text: true }, { tessedit_pageseg_mode: String(lines > 1 ? 6 : layout) })
   return { text: text.trim(), confidence }
 }

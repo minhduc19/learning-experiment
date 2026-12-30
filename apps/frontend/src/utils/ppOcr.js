@@ -1,71 +1,22 @@
 // PP-OCRv6 (small), run in this browser. It finds lines of text, then reads each one.
+import { drawBox, ocrClient, picture, wholeImage } from './ocrClient'
 import { splitWords } from './splitWords'
 
 const LINE = 48, LONGEST = 1280, SURE = 50
-let worker, jobs = 0
-const waiting = new Map()
-
-function start() {
-  worker = new Worker(new URL('./ppOcr.worker.js', import.meta.url), { type: 'module' })
-  worker.onmessage = ({ data: { id, progress, result, problem } }) => {
-    const job = waiting.get(id)
-    if (progress !== undefined) return job.onProgress?.(progress)
-    waiting.delete(id)
-    if (problem) job.reject(new Error(problem))
-    else job.resolve(result)
-  }
-  worker.onerror = event => {
-    event.preventDefault?.()
-    for (const job of waiting.values()) job.reject(new Error(event.message || 'PP-OCRv6 stopped'))
-    waiting.clear()
-    loaded.clear()
-    worker.terminate()
-    worker = undefined
-  }
-}
-function ask(task, details = {}, onProgress) {
-  if (!worker) start()
-  return new Promise((resolve, reject) => {
-    const id = ++jobs
-    waiting.set(id, { resolve, reject, onProgress })
-    worker.postMessage({ id, task, ...details })
-  })
-}
-const loaded = new Set()
-async function load(names, onProgress) {
-  if (names.every(name => loaded.has(name))) return
-  await ask('load', { names }, onProgress && (part => onProgress(part, 'Loading PP-OCRv6')))
-  names.forEach(name => loaded.add(name))
-}
-
-function picture(width, height, draw) {
-  const canvas = document.createElement('canvas')
-  canvas.width = width
-  canvas.height = height
-  const context = canvas.getContext('2d', { willReadFrequently: true })
-  context.imageSmoothingQuality = 'high'
-  draw(context)
-  return context.getImageData(0, 0, width, height)
-}
-const readable = ({ data, width, height }) => ({ image: { data, width, height } })
+const { ask, load } = ocrClient('PP-OCRv6', () => new Worker(new URL('./ppOcr.worker.js', import.meta.url), { type: 'module' }))
 
 async function findLines(image) {
   const ratio = Math.min(1, LONGEST / Math.max(image.width, image.height)) * Math.max(1, Math.min(4, 320 / Math.max(image.width, image.height)))
   const [width, height] = [image.width, image.height].map(side => Math.max(32, Math.round(side * ratio / 32) * 32))
-  const boxes = await ask('detect', readable(picture(width, height, context => context.drawImage(image, 0, 0, width, height))))
+  const boxes = await ask('detect', { image: picture(width, height, context => context.drawImage(image, 0, 0, width, height)) })
   const x = image.width / width, y = image.height / height
   return boxes.map(box => ({ ...box, x: box.x * x, y: box.y * y, width: box.width * x, height: box.height * y }))
 }
 // Read one line, straightened and scaled to the height the model expects.
 async function readBox(image, box) {
-  const scale = LINE / box.height, width = Math.max(8, Math.min(3200, Math.ceil(box.width * scale)))
-  const line = picture(width, LINE, context => {
-    context.scale(width / box.width, scale)
-    context.translate(box.width / 2, box.height / 2)
-    context.rotate(-box.angle)
-    context.drawImage(image, -box.x, -box.y)
-  })
-  return { ...await ask('read', readable(line)), line, box }
+  const width = Math.max(8, Math.min(3200, Math.ceil(box.width * LINE / box.height)))
+  const line = picture(width, LINE, context => drawBox(context, image, box, 0, 0, width, LINE))
+  return { ...await ask('read', { image: line }), line, box }
 }
 async function readLine(image, box) {
   const level = await readBox(image, box)
@@ -142,12 +93,12 @@ export const text = async (image, onProgress) => joined(await readLines(image, o
 export const prepare = onProgress => load(['read'], onProgress)
 
 export const inkSizes = [['', LINE]]
-export async function ink(image, lines) {
+export async function ink(image, { lines }) {
   if (lines > 1) {
     const found = await readLines(image)
     return { text: joined(found), confidence: found.reduce((sum, line) => sum + line.confidence, 0) / (found.length || 1) }
   }
   await prepare()
-  const { letters, confidence } = await readBox(image, { x: image.width / 2, y: image.height / 2, width: image.width, height: image.height, angle: 0 })
+  const { letters, confidence } = await readBox(image, wholeImage(image))
   return { text: letters.map(letter => letter.text).join('').trim(), confidence }
 }

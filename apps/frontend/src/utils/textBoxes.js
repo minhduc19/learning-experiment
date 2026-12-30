@@ -1,6 +1,6 @@
 // Turns the text detector's map (how likely each pixel is text, 0–1) into rotated boxes,
-// following PaddleOCR's own steps and settings.
-const PIXEL = .3, BOX = .5, GROW = 1.6
+// following the steps PaddleOCR and docTR share. The defaults are PaddleOCR's.
+const PIXEL = .3
 
 // The smallest rotated rectangle around a set of points.
 function smallestBox(points) {
@@ -52,12 +52,13 @@ function score(map, width, height, box) {
 }
 
 // Boxes are { x, y, width, height, angle } around their centre, in reading order.
-export function textBoxes(map, width, height) {
+export function textBoxes(map, width, height, { grow: growth = 1.6, thicken = true, sure = .5, smallest = 3 } = {}) {
+  const reach = thicken ? [[0, 0], [1, 0], [0, 1], [1, 1]] : [[0, 0]]
   const mask = new Uint8Array(width * height), boxes = []
   for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
     if (map[y * width + x] <= PIXEL) continue
     // Thicken by one pixel, which joins letters that nearly touch.
-    for (const [dx, dy] of [[0, 0], [1, 0], [0, 1], [1, 1]]) if (x + dx < width && y + dy < height) mask[(y + dy) * width + x + dx] = 1
+    for (const [dx, dy] of reach) if (x + dx < width && y + dy < height) mask[(y + dy) * width + x + dx] = 1
   }
   for (let start = 0; start < mask.length; start++) {
     if (mask[start] !== 1) continue
@@ -73,9 +74,9 @@ export function textBoxes(map, width, height) {
       }
     }
     const box = smallestBox([...rows].flatMap(([y, [from, to]]) => from === to ? [[from, y]] : [[from, y], [to, y]]))
-    if (!box || Math.min(box.width, box.height) < 3 || score(map, width, height, box) < BOX) continue
+    if (!box || Math.min(box.width, box.height) < smallest || score(map, width, height, box) < sure) continue
     // The detector marks the core of each line, so grow the box to cover whole letters.
-    const grow = 2 * GROW * box.width * box.height / (2 * (box.width + box.height))
+    const grow = 2 * growth * box.width * box.height / (2 * (box.width + box.height))
     boxes.push({ ...box, width: box.width + grow, height: box.height + grow })
   }
   return inReadingOrder(boxes)

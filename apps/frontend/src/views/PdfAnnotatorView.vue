@@ -681,7 +681,7 @@ function holdStill(event) {
 const menu = ref(null)
 function openMenu(name, event, details = {}) {
   const { left, bottom } = event.currentTarget.getBoundingClientRect()
-  const height = name === 'ocr' ? 90 + engines.length * 80 : 0
+  const height = name === 'ocr' ? 80 + engines.length * 105 : 0
   menu.value = { name, ...details, style: { left: Math.max(8, Math.min(left, innerWidth - 300)) + 'px', top: Math.max(8, Math.min(bottom + 10, innerHeight - height)) + 'px' } }
 }
 
