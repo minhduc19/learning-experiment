@@ -1,6 +1,7 @@
 <script setup>
 defineProps({ name: String })
 const icons = {
+  link: 'M10 14a4 4 0 0 0 6 .4l3-3a4 4 0 0 0-5.700-5.700l-1.500 1.500M14 10a4 4 0 0 0-6-.4l-3 3a4 4 0 0 0 5.700 5.700l1.500-1.500',
   list: 'M4 5h16v14H4zM10 5v14M6.5 9h1M6.5 12h1',
   open: 'M3 19V6h6l2 2h8v3M3 19l3-8h16l-3 8z',
   download: 'M12 4v11M7.5 11 12 15.5 16.5 11M5 20h14',

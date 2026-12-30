@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, toRaw, watch } from 'vue'
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { rgb } from '@cantoo/pdf-lib'
@@ -18,6 +18,7 @@ import { fingerprint, removeSaved, revisionOf, saveAll, savedDocuments, savedFil
 import { basic, bestForInk, engineName, engines, loadEngine } from '../utils/ocr'
 import { editPdf, insertPdfs } from '../utils/pdfEdit'
 import { makeBackup, readBackup, workOf } from '../utils/backup'
+import { closest, connect, partsOf, separate, stretches, without } from '../utils/connect'
 import { embeddedText, screenshot } from '../utils/pdfRegion'
 import { embeddedWords, scannedWords } from '../utils/pdfWords'
 import { isPalm, penSeen, startWriting, stopWriting, writing } from '../utils/pen'
@@ -57,7 +58,7 @@ const reading = computed(() => Object.entries(found.value).find(([, entry]) => e
 // Hides the word boxes and selections, to read the page as normal.
 const showWords = ref(true)
 const marksOn = number => [...marks.value, stroke.value].filter(m => m?.page === number && (showWords.value || !props.words || !m.capture))
-const selectedWords = computed(() => new Map(captures.value.map(m => [m.page + ':' + m.order, m])))
+const selectedWords = computed(() => new Map(captures.value.flatMap(m => partsOf(m).map(part => [m.page + ':' + part.order, m]))))
 
 // The open PDFs. Contents and annotations of those not on screen wait in `shelf`.
 const documents = ref([]), current = ref(null)
@@ -202,6 +203,8 @@ async function openDocument(item, again = false) {
     redoStack.value = []
     // Undo belongs to the PDF that was open before.
     undoInsert.value = null
+    steps.value = []
+    connecting.value = false
     active.value = null
     covered.value = !!item.covered && captures.value.length > 0
     answerMode.value = item.answerMode || answerMode.value
@@ -248,7 +251,7 @@ async function removeDocument(item) {
 
 // Saving. The signature changes with every edit but not with every point of a stroke.
 const unsaved = computed(() => documents.value.some(item => item.dirty))
-const signature = computed(() => marks.value.map(m => [m.page, m.order, m.points.length, m.colour, m.answer, m.ink?.length, m.known, m.capture?.text, m.capture?.engine, !!m.capture?.image].join()).join('|'))
+const signature = computed(() => marks.value.map(m => [m.page, m.order, m.points.length, m.parts?.length, m.colour, m.answer, m.ink?.length, m.known, m.capture?.text, m.capture?.engine, !!m.capture?.image].join()).join('|'))
 watch([() => current.value?.id, signature], ([id], [before]) => { if (id && id === before) current.value.dirty = true })
 const plain = value => JSON.parse(JSON.stringify(value))
 // Work under way is not kept: a saved mark must not wait for it for ever.
@@ -511,6 +514,7 @@ async function readPage(number, engine) {
   if (!await findWords(number, engine) || item !== current.value) return
   marks.value = marks.value.filter(m => !m.capture || m.page !== number)
   redoStack.value = []
+  steps.value = []
   undoInsert.value = null
 }
 function chooseTool(tool) {
@@ -522,12 +526,92 @@ function toggleWord(number, { text, box: { x, y, width, height } }, order) {
   redoStack.value = []
   // Undoing a deletion now could select the same word twice.
   undoInsert.value = null
-  if (mark) {
-    marks.value = marks.value.filter(m => m !== mark)
+  const phrase = connecting.value && phraseMark.value?.page === number ? phraseMark.value : null
+  if (mark && mark === phrase || mark && !connecting.value) {
+    if (!mark.parts) marks.value = marks.value.filter(m => m !== mark)
+    else swap([mark], [without(mark, order)], connecting.value ? '' : `“${short(text)}” removed from the phrase`)
     return
   }
-  marks.value.push({ page: number, mode: 'Rectangle', order, points: [[x - 1, y - .5], [x + width + 1, y + height + .5]], colour: colour.value, answer: '', ink: [], capture: { image: '', text, status: '', copied: false } })
+  if (mark) return phrase ? swap([phrase, mark], [connect(phrase, mark)]) : startPhrase(mark)
+  const added = { page: number, mode: 'Rectangle', order, points: [[x - 1, y - .5], [x + width + 1, y + height + .5]], colour: colour.value, answer: '', ink: [], capture: { image: '', text, status: '', copied: false } }
+  if (phrase) return swap([phrase], [connect(phrase, added)])
+  marks.value.push(added)
   active.value = marks.value.at(-1)
+  if (connecting.value) startPhrase(active.value)
+}
+
+// Connecting. While it is on, each word tapped or rectangle drawn joins the current phrase.
+const connecting = ref(false), phrase = ref(null)
+const phraseMark = computed(() => marks.value.includes(phrase.value) ? phrase.value : null)
+const short = text => text.length > 24 ? text.slice(0, 23) + '…' : text
+function startPhrase(mark) { phrase.value = active.value = mark }
+function toggleConnecting() {
+  if (connecting.value) { connecting.value = false; return }
+  chooseTool(boxTool)
+  // An earlier message would hide the instructions.
+  notice.value = ''
+  undoInsert.value = null
+  // Continue with the selection in use, if it is on this page.
+  phrase.value = active.value?.page === page.value && captures.value.includes(active.value) ? active.value : null
+  connecting.value = true
+}
+watch([covered, showWords, mode], () => { if (covered.value || !showWords.value || mode.value !== boxTool) connecting.value = false })
+const isPending = ({ capture }) => !!capture.busy || /^(Reading|Loading|No text in the PDF here)/.test(capture.status)
+// The selection offered in a card to connect with.
+const partner = mark => isPending(mark) ? null : closest(mark, captures.value.filter(other => !isPending(other)))
+// Text can take a moment to read from a drawn rectangle, so these join one after another.
+const readings = new WeakMap(), successors = new WeakMap()
+let joining = Promise.resolve()
+function latest(mark) {
+  while (!marks.value.includes(mark) && successors.has(toRaw(mark))) mark = successors.get(toRaw(mark))
+  return mark
+}
+function joinWhenRead(into, mark) {
+  joining = joining.then(async () => {
+    await Promise.all([readings.get(toRaw(into)), readings.get(toRaw(mark))])
+    const target = latest(into)
+    if (target !== mark && mark.capture && [target, mark].every(m => marks.value.includes(m))) swap([target, mark], [connect(target, mark)])
+  })
+}
+
+// Replaces selections by others in the same place, as one step that Undo takes back.
+const steps = shallowRef([])
+function swap(before, after, text = '') {
+  const places = before.map(mark => [marks.value.indexOf(mark), mark]).sort((a, b) => a[0] - b[0])
+  const follow = (from, to) => { for (const kept of [phrase, active]) if (from.includes(kept.value)) kept.value = to[0] ?? null }
+  before.forEach(stopWaiting)
+  const rest = marks.value.filter(mark => !before.includes(mark))
+  rest.splice(places[0][0], 0, ...after)
+  marks.value = rest
+  redoStack.value = []
+  const placed = marks.value.slice(places[0][0], places[0][0] + after.length)
+  if (placed.length) for (const mark of before) successors.set(toRaw(mark), placed[0])
+  follow(before, placed)
+  const step = { count: marks.value.length, last: marks.value.at(-1), undo() {
+    steps.value = steps.value.filter(other => other !== step)
+    if (!placed.every(mark => marks.value.includes(mark))) return
+    const list = marks.value.filter(mark => !placed.includes(mark))
+    for (const [at, mark] of places) list.splice(at, 0, mark)
+    marks.value = list
+    redoStack.value = []
+    if (placed.length) follow(placed, before)
+    else active.value = before[0]
+  } }
+  steps.value = [...steps.value, step]
+  if (text) notify(text, step.undo)
+}
+// The Undo button takes back the last change: a mark that was added, or a step above.
+function undo() {
+  const step = steps.value.at(-1)
+  if (step && marks.value.length === step.count && marks.value.at(-1) === step.last) {
+    // The message about this step, if any, would offer the same again.
+    if (undoInsert.value === step.undo) { undoInsert.value = null; notice.value = '' }
+    step.undo()
+  } else if (marks.value.length) redoStack.value.push(marks.value.pop())
+}
+function connectWith(mark, other) {
+  const made = connect(mark, other)
+  swap([mark, other], [made], `Connected as “${short(made.capture.text) || 'no text'}”`)
 }
 
 function point(event) {
@@ -561,7 +645,12 @@ function finish(event) {
     if (mark.points.some(([a,b]) => a !== x || b !== y)) {
       marks.value.push(mark)
       redoStack.value = []
-      if (mark.mode === 'Rectangle') capture(marks.value.at(-1))
+      if (mark.mode === 'Rectangle') {
+        const added = marks.value.at(-1), into = connecting.value && phraseMark.value?.page === added.page ? phraseMark.value : null
+        readings.set(toRaw(added), capture(added))
+        if (into) joinWhenRead(into, added)
+        else if (connecting.value && added.capture) startPhrase(added)
+      }
     }
   }
   pointer = null
@@ -616,18 +705,10 @@ function editText({ capture }) {
   if (!capture.busy) capture.status = ''
 }
 function deleteSelection(mark) {
-  const index = marks.value.indexOf(mark)
-  if (index < 0) return
-  marks.value.splice(index, 1)
-  redoStack.value = []
-  if (active.value === mark) active.value = null
+  if (!marks.value.includes(mark)) return
+  swap([mark], [], 'Selection deleted')
   // Nothing is left to cover, and Show is disabled without selections.
   if (!captures.value.length) covered.value = false
-  notify('Selection deleted', () => {
-    marks.value.splice(index, 0, mark)
-    redoStack.value = []
-    active.value = mark
-  })
 }
 function chooseCaptureOcr(mark, event) {
   openMenu('ocr', event, { title: 'Read this picture again with', used: mark.capture.engine, choose: id => readCapture(mark, id) })
@@ -886,8 +967,8 @@ function area(mark) {
   const { width, height } = box(mark.points)
   return width * height
 }
-function coverStyle(mark) {
-  const { x, y, width, height } = box(mark.points), sheetSize = sizes.value[mark.page - 1]
+function coverStyle(mark, points = mark.points) {
+  const { x, y, width, height } = box(points), sheetSize = sizes.value[mark.page - 1]
   // Size the writing to roughly match the text being covered.
   const lines = Math.max(1, mark.capture.text.split('\n').length)
   return {
@@ -915,11 +996,12 @@ async function download() {
         if (!views.has(mark.page)) views.set(mark.page, (await source.getPage(mark.page)).getViewport({ scale: 1 }))
         const view = views.get(mark.page), unit = asPictures ? 1 : view.userUnit
         const target = output.getPage(mark.page - 1)
-        const points = mark.points.map(([x,y]) => asPictures ? [x, view.height - y] : view.convertToPdfPoint(x,y))
+        const place = ([x,y]) => asPictures ? [x, view.height - y] : view.convertToPdfPoint(x,y)
+        const points = mark.points.map(place)
         if (mark.mode === 'Highlight') {
           target.drawRectangle({ ...box(points), color: rgb(1,.82,0), opacity: .35 })
         } else if (mark.mode === 'Rectangle') {
-          target.drawRectangle({ ...box(points), borderColor: pdfColour(mark.colour), borderWidth: (props.words ? 1.2 : 2) / unit })
+          for (const corners of stretches(mark)) target.drawRectangle({ ...box(corners.map(place)), borderColor: pdfColour(mark.colour), borderWidth: (props.words ? 1.2 : 2) / unit })
         } else {
           for (let i = 1; i < points.length; i++) {
             const [x,y] = points[i-1], [a,b] = points[i]
@@ -1076,7 +1158,7 @@ function leaveApp() {
 
 <template>
   <main ref="root" class="annotator" :class="{ still: still || writing, 'apple-fullscreen': apple && fullscreen }"
-    @gesturestart.prevent @focusout="settle" @keydown.esc="menu ? menu = null : bubbleFor = null">
+    @gesturestart.prevent @focusout="settle" @keydown.esc="menu ? menu = null : connecting ? connecting = false : bubbleFor = null">
     <h1 class="hidden">PDF annotator<template v-if="words"> 2</template></h1>
     <input ref="input" hidden type="file" accept=".pdf,.zip,application/pdf,application/zip" multiple @change="addFiles">
     <input ref="backupInput" hidden type="file" accept=".zip,application/zip" aria-label="Backup file" @change="chooseBackup">
@@ -1112,6 +1194,7 @@ function leaveApp() {
               <b :style="{ background: tool === boxTool ? colour : tool === 'Highlight' ? '#ffd84d' : '#4a7be0' }"></b>
             </button>
             <button v-if="tool === boxTool" class="chevron" title="Outline colour" aria-label="Outline colour" :aria-expanded="menu?.name === 'colour'" @click="openMenu('colour', $event)"><ToolIcon name="down"/></button>
+            <button v-if="tool === boxTool" class="labelled" :title="connecting ? 'Stop connecting' : words ? 'Connect words into one phrase' : 'Connect rectangles into one phrase'" aria-label="Connect" :aria-pressed="connecting" @click="toggleConnecting"><ToolIcon name="link"/><span class="label">Connect</span></button>
           </template>
         </template>
         <template v-else>
@@ -1127,7 +1210,7 @@ function leaveApp() {
         <button class="labelled" :title="covered ? 'Show the text' : 'Hide the text'" :disabled="!captures.length" :aria-pressed="covered" @click="covered = !covered"><ToolIcon :name="covered ? 'show' : 'hide'"/><span class="label">{{ covered ? 'Show' : 'Hide' }}</span><span class="hidden"> {{ words ? 'selection' : 'rectangles' }}</span></button>
         <span v-if="covered" class="score" role="status" :aria-label="correct + ' of ' + captures.length + ' correct'">{{ correct }} / {{ captures.length }} ✓</span>
         <template v-else>
-          <button title="Undo" aria-label="Undo" :disabled="!marks.length" @click="redoStack.push(marks.pop())"><ToolIcon name="undo"/></button>
+          <button title="Undo" aria-label="Undo" :disabled="!marks.length && !steps.length" @click="undo"><ToolIcon name="undo"/></button>
           <button title="Redo" aria-label="Redo" :disabled="!redoStack.length" @click="marks.push(redoStack.pop())"><ToolIcon name="redo"/></button>
         </template>
         <i></i>
@@ -1167,11 +1250,11 @@ function leaveApp() {
       <section v-if="count && panelOpen" id="selections" class="captures" aria-label="Selections">
         <h2>Selections</h2>
         <div ref="panel" class="cards">
-          <p v-if="!captures.length">{{ words ? 'Tap a word on the page to select it. Tap it again to deselect it.' : 'Draw a rectangle on the page to add it here.' }}</p>
+          <p v-if="!captures.length">{{ words ? 'Tap a word on the page to select it. Tap it again to deselect it. To practise a phrase as one, press Connect and tap its words.' : 'Draw a rectangle on the page to add it here. To practise a phrase as one, press Connect and draw around its parts.' }}</p>
           <ol>
             <li v-for="(mark, i) in captures" :key="i" :class="{ active: mark === active }" :style="{ borderLeftColor: mark.colour }" @click="openCard(mark)">
               <button class="selection" :aria-current="mark === active" title="Go to this rectangle" @click.stop="showSelection(mark)">
-                <small>{{ i + 1 }} · Page {{ mark.page }}</small>
+                <small>{{ i + 1 }} · Page {{ mark.page }}<template v-if="mark.parts"> · {{ mark.parts.length }} connected</template></small>
                 <span v-if="!covered">{{ mark.capture.text || mark.capture.status || 'No text' }}</span>
               </button>
               <button class="delete" title="Delete selection" :aria-label="'Delete selection ' + (i + 1)" @click.stop="deleteSelection(mark)"><ToolIcon name="clear"/></button>
@@ -1185,11 +1268,14 @@ function leaveApp() {
               </div>
               <div v-else-if="mark === active" class="selection-details">
                 <img v-if="mark.capture.image" :src="mark.capture.image" :alt="'Screenshot of selection ' + (i + 1)">
+                <template v-for="(part, k) in mark.parts" :key="k"><img v-if="part.image" :src="part.image" :alt="'Screenshot of part ' + (k + 1) + ' of selection ' + (i + 1)"></template>
                 <p v-if="mark.capture.text && mark.capture.status" role="status">{{ mark.capture.status }}</p>
                 <textarea v-model="mark.capture.text" :aria-label="'Text in selection ' + (i + 1)" placeholder="Type the text here" rows="3" @input="editText(mark)"></textarea>
                 <div class="capture-actions">
                   <button v-if="mark.capture.text" @click="copyText($event, mark.capture)">{{ mark.capture.copied ? 'Copied' : 'Copy text' }}</button>
                   <button v-if="mark.capture.image && (mark.capture.engine || !mark.capture.text)" aria-label="Read this picture again" :disabled="mark.capture.busy" @click="chooseCaptureOcr(mark, $event)">Read again…</button>
+                  <button v-if="partner(mark)" class="connect" @click.stop="connectWith(mark, partner(mark))"><ToolIcon name="link"/>Connect with “{{ short(partner(mark).capture.text) || 'selection ' + (captures.indexOf(partner(mark)) + 1) }}”</button>
+                  <button v-if="mark.parts" @click.stop="swap([mark], separate(mark), 'Separated')">Separate</button>
                   <a v-if="mark.capture.image" :href="mark.capture.image" :download="name.replace(/\.pdf$/i, '') + '-selection-' + (i + 1) + '.png'">Save screenshot</a>
                 </div>
               </div>
@@ -1216,7 +1302,11 @@ function leaveApp() {
               :aria-label="'Draw on page ' + n" @pointerdown="begin($event, n)" @pointermove="move" @pointerup="finish" @pointercancel="finish" @touchstart="holdStill" @touchmove="holdStill">
               <template v-for="(mark,i) in marksOn(n)" :key="i">
                 <rect v-if="mark.mode === 'Highlight'" v-bind="box(mark.points)" fill="#ffd100" opacity=".35"/>
-                <rect v-else-if="mark.mode === 'Rectangle'" v-bind="box(mark.points)" :class="{ 'active-rectangle': mark === active }" :visibility="covered && mark.capture ? 'hidden' : 'visible'" :fill="words || (mark === active && panelOpen) ? mark.colour : 'none'" :fill-opacity="words ? .25 : .15" :stroke="mark.colour" :stroke-width="words ? 1.2 : 2"/>
+                <template v-else-if="mark.mode === 'Rectangle'">
+                <rect v-for="(points, k) in stretches(mark)" :key="k" v-bind="box(points)" :class="{ 'active-rectangle': mark === active }" :visibility="covered && mark.capture ? 'hidden' : 'visible'" :fill="words || (mark === active && panelOpen) ? mark.colour : 'none'" :fill-opacity="words ? .25 : .15" :stroke="mark.colour" :stroke-width="words ? 1.2 : 2"/>
+                <!-- Shows which boxes belong together when the phrase is not in one piece. -->
+                <polyline v-if="mark.parts && !covered" class="connection" :points="stretches(mark).map(points => { const { x, y, width, height } = box(points); return (x + width / 2) + ',' + (y + height) }).join(' ')" fill="none" :stroke="mark.colour"/>
+                </template>
                 <polyline v-else :points="mark.points.map(p => p.join(',')).join(' ')" fill="none" stroke="#1f408c" stroke-width="2"/>
               </template>
               <g v-if="words && showWords && mode === boxTool && !covered">
@@ -1234,6 +1324,10 @@ function leaveApp() {
                   autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" :rows="words ? 1 : 2" @keydown.enter="words && $event.preventDefault()" @focus="answerOnPage(mark)"></textarea>
                 <span v-if="isCorrect(mark)" class="tick" role="img" aria-label="Correct">✓</span>
               </div>
+              <!-- The rest of a phrase in several pieces is only hidden; its answer goes in the first piece. -->
+              <template v-for="mark in coversOn(n)" :key="captures.indexOf(mark)">
+                <button v-for="(points, k) in stretches(mark).slice(1)" :key="k" class="cover rest" :class="{ word: words, correct: isCorrect(mark), 'active-cover': mark === active }" :style="coverStyle(mark, points)" :aria-label="'Rest of selection ' + (captures.indexOf(mark) + 1) + ': answer in its first part'" @click="showSelection(mark)"></button>
+              </template>
             </template>
           </div>
           <section v-if="bubble" :key="captures.indexOf(bubble.mark)" ref="bubbleBox" class="bubble" :style="bubble.style" :aria-label="'Write selection ' + (captures.indexOf(bubble.mark) + 1)">
@@ -1253,10 +1347,15 @@ function leaveApp() {
 
       <StepButtons v-if="covered && !panelOpen && !bubble" class="floating-steps" :at="activeNumber" :count="captures.length" @step="step"/>
 
-      <div v-if="error || notice || busy || (reading && !covered)" class="toast">
+      <div v-if="error || notice || busy || connecting || (reading && !covered)" class="toast">
         <p v-if="error" role="alert">{{ error }} <button @click="error = ''">Dismiss</button></p>
         <p v-else-if="busy" role="status">Working…</p>
         <p v-else-if="notice" role="status">{{ notice }} <button v-if="undoInsert" @click="undoInsertion">Undo</button></p>
+        <template v-else-if="connecting">
+          <p role="status">{{ phraseMark ? `Connecting “${short(phraseMark.capture.text) || '…'}”. ${words ? 'Tap' : 'Draw around'} the next part.` : words ? 'Tap the first word of the phrase.' : 'Draw around the first part of the phrase.' }}</p>
+          <button v-if="phraseMark" @click="phrase = active = null">New phrase</button>
+          <button @click="connecting = false">Done</button>
+        </template>
         <template v-else>
           <span role="status">{{ reading[1].stage || 'Reading page ' + reading[0] }}…</span>
           <!-- Without a value the bar shows activity while the reader loads. -->
@@ -1336,6 +1435,8 @@ button:disabled { cursor: default; opacity: .4; }
 .word:hover { fill: #1f5fd1; fill-opacity: .15; }
 .word:focus-visible { stroke: #28543e; stroke-width: 1.6; }
 .cover { position: absolute; background: white; border: 2px solid var(--colour); }
+.cover.rest { padding: 0; border-style: dashed; }
+.connection { stroke-width: 1; stroke-dasharray: 3 2; opacity: .8; pointer-events: none; }
 .cover textarea { display: block; width: 100%; height: 100%; padding: 0 .3em; border: 0; background: none; color: inherit; resize: none; line-height: 1.3; font-size: max(11px, var(--writing)); }
 .cover.word { border-width: 1px; }
 .cover.word textarea { padding: 0 1px; overflow: hidden; white-space: nowrap; line-height: 1.2; font-size: max(9px, var(--writing)); }
@@ -1384,6 +1485,8 @@ button:disabled { cursor: default; opacity: .4; }
 .captures textarea { width: 100%; padding: .4rem .5rem; font-size: 1rem; resize: none; color: inherit; background: #131316; border: 1px solid #44444d; border-radius: .35rem; }
 .list-pad { border-radius: .35rem; background: white; }
 .captures footer button, .capture-actions button { min-height: 2.4rem; padding: .3rem .7rem; color: inherit; background: #34343b; border: 1px solid #4a4a54; border-radius: .4rem; }
+.capture-actions .connect { display: flex; align-items: center; gap: .4rem; text-align: left; }
+.capture-actions .connect .icon { flex: none; width: 1.1rem; }
 .capture-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; }
 
 .floating-steps { position: absolute; left: 1.25rem; bottom: 1.25rem; z-index: 1; padding: .2rem .3rem; background: #232328; border: 1px solid #44444d; border-radius: .7rem; box-shadow: 0 8px 24px #0008; }
