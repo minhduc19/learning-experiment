@@ -299,13 +299,17 @@ function store(choose, insist = false) {
       })
       const lost = items.find(item => item.conflict && item.dirty)
       if (lost) error.value = `“${lost.name}” was changed in another tab, so this version was not saved. Reload to see the other version, or press Save to replace it with this one.`
-      else paused = false
+      else {
+        paused = false
+        if (error.value.startsWith('Not saved:')) error.value = ''
+      }
       return !lost
     } catch (problem) {
       items.forEach((item, i) => { item.dirty ||= before[i].dirty; item.changed ||= before[i].changed })
-      // Do not repeat the same failure after every edit; Save tries again.
+      console.error(problem)
+      // Do not repeat the same failure after every edit; Save and coming back to this page try again.
       paused = true
-      error.value = problem?.name === 'QuotaExceededError' ? 'Not saved: this browser has no room left for these PDFs.' : 'Not saved: this browser did not allow it. Private windows often block saving.'
+      error.value = problem?.name === 'QuotaExceededError' ? 'Not saved: this browser has no room left for these PDFs.' : `Not saved: this browser did not allow it. Press Save to try again; private windows often block saving. (${problem?.message || problem})`
       return false
     } finally { for (const item of items) item.saving = false }
   })
@@ -331,7 +335,10 @@ function scheduleSave() {
 watch([hasEdits, signature], scheduleSave)
 // The place in the PDF is saved when leaving, not after every scroll.
 watch([() => current.value?.id, page, covered, answerMode], ([id], [before]) => { if (id && id === before) current.value.moved = true })
-function saveWhenHidden() { if (document.visibilityState === 'hidden' && !paused) saveEdits() }
+function saveWhenHidden() {
+  if (document.visibilityState !== 'hidden') { paused = false; return scheduleSave() }
+  if (!paused) saveEdits()
+}
 function addSaved(details) {
   const { marks, found, id, name, print, added, page, covered, answerMode, openedAt, savedAt } = details
   shelf.set(id, { bytes: null, marks, found })
@@ -783,7 +790,9 @@ function step(by) {
 }
 // Tapping the page closes the bubble, but a palm lifted while writing does not.
 function leaveBubble(event) {
-  if (!writing.value && !event.target.closest('.bubble, .cover')) bubbleFor.value = null
+  // The path was fixed when tapped; a button such as Show answer has already been replaced by now.
+  const inside = event.composedPath().some(part => part.matches?.('.bubble, .cover'))
+  if (!writing.value && !inside) bubbleFor.value = null
 }
 watch(covered, now => {
   bubbleFor.value = null
