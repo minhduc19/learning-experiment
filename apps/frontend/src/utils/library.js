@@ -9,18 +9,34 @@ function open() {
       request.result.createObjectStore('documents', { keyPath: 'id' })
       request.result.createObjectStore('files')
     }
-    request.onsuccess = () => resolve(request.result)
+    request.onsuccess = () => {
+      // Safari can drop the connection, for example after the iPad has slept.
+      request.result.onclose = () => { database = undefined }
+      resolve(request.result)
+    }
     request.onerror = () => reject(request.error)
   }).catch(error => { database = undefined; throw error })
   return database
 }
 
+// Tries once more on a new connection, because the old one may have been dropped without notice.
 async function run(mode, work) {
+  try { return await attempt(mode, work) }
+  catch (problem) {
+    if (['QuotaExceededError', 'DataCloneError'].includes(problem?.name)) throw problem
+    const old = database
+    database = undefined
+    old?.then(connection => connection.close()).catch(() => {})
+    await new Promise(resolve => setTimeout(resolve, 300))
+    return attempt(mode, work)
+  }
+}
+async function attempt(mode, work) {
   const transaction = (await open()).transaction(['documents', 'files'], mode)
   return new Promise((resolve, reject) => {
     const request = work(transaction.objectStore('documents'), transaction.objectStore('files'))
     transaction.oncomplete = () => resolve(request?.result)
-    transaction.onerror = transaction.onabort = () => reject(transaction.error)
+    transaction.onerror = transaction.onabort = () => reject(transaction.error || new Error('The browser stopped saving'))
   })
 }
 
@@ -38,12 +54,15 @@ export const revisionOf = saved => saved ? saved.revision || 'first' : null
 export async function saveAll(entries) {
   // Not offered on plain HTTP; asks the browser not to clear this data.
   navigator.storage?.persist?.().catch(() => {})
-  const conflicts = []
+  let conflicts
   await run('readwrite', (documents, files) => {
+    conflicts = []
     for (const { details, bytes, revision, replace } of entries) {
       const request = documents.get(details.id)
       request.onsuccess = () => {
-        if (!replace && revisionOf(request.result) !== revision) return conflicts.push(details.id)
+        // A first try may have been saved although the browser reported a failure.
+        const saved = revisionOf(request.result)
+        if (!replace && saved !== revision && saved !== details.revision) return conflicts.push(details.id)
         documents.put(details)
         if (bytes) files.put(bytes, details.id)
       }
